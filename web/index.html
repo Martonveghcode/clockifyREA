@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>clockifyREA</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <nav aria-label="Main navigation">
+      <button class="nav-item selected" data-page="tracker"><span>◷</span> Time Tracker</button>
+      <button class="nav-item" data-page="reports"><span>▥</span> Reports</button>
+      <button class="nav-item" data-page="projects"><span>▦</span> Projects</button>
+    </nav>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <nav class="compact-nav" aria-label="Compact navigation">
+        <button class="nav-item selected" data-page="tracker" title="Time Tracker">Timer</button>
+        <button class="nav-item" data-page="reports" title="Reports">Reports</button>
+        <button class="nav-item" data-page="projects" title="Projects">Projects</button>
+      </nav>
+      <div class="window-drag pywebview-drag-region" title="Drag window" aria-hidden="true"></div>
+      <div class="top-actions">
+        <button class="toolbar-button" id="compact-manual" title="Add time manually" aria-label="Add time manually">＋</button>
+        <a class="toolbar-button" id="browser-link" href="/" target="_blank" title="Open in browser" aria-label="Open in browser">↗</a>
+        <button class="toolbar-button" id="window-mode" title="Expand window" aria-label="Expand window"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/></svg></button>
+        <button class="toolbar-button native-window-button" id="window-minimize" title="Minimize" aria-label="Minimize">−</button>
+        <button class="toolbar-button native-window-button" id="window-close" title="Close" aria-label="Close">×</button>
+      </div>
+    </header>
+    <section class="content page" id="tracker-page">
+      <div class="page-heading"><div><h1>Time Tracker</h1><p>Track your work, one activity at a time.</p></div><button class="secondary" id="manual-button">＋ Add time manually</button></div>
+      <div class="timer-card">
+        <input id="timer-description" type="text" maxlength="500" placeholder="What are you working on?" aria-label="Activity description">
+        <div class="timer-controls"><select id="timer-project" aria-label="Project"><option value="">＋ Project</option></select><div id="timer-display">00:00:00</div><button id="timer-button" class="primary">START</button></div>
+      </div>
+      <div class="week-summary"><span>This week total</span><strong id="week-total">00:00:00</strong></div>
+      <div class="section-title"><h2>Recent entries</h2></div>
+      <div id="entries" class="entries"></div>
+    </section>
+    <section class="content page hidden" id="reports-page">
+      <div class="page-heading"><div><h1>Reports</h1><p>See where your tracked time goes.</p></div><button class="secondary" id="export-button">↓ Export CSV</button></div>
+      <div class="report-toolbar"><label>From <input type="date" id="report-from"></label><label>To <input type="date" id="report-to"></label><button class="secondary" id="this-week">This week</button><button class="secondary" id="this-month">This month</button></div>
+      <div class="stat-grid"><div class="stat-card"><small>TOTAL TRACKED</small><strong id="stat-total">0h 00m</strong></div><div class="stat-card"><small>DAILY AVERAGE</small><strong id="stat-average">0h 00m</strong></div><div class="stat-card"><small>ENTRIES</small><strong id="stat-entries">0</strong></div><div class="stat-card"><small>PROJECTS</small><strong id="stat-projects">0</strong></div></div>
+      <div class="report-grid"><div class="panel"><div class="panel-heading"><h2>Time by day</h2><small>Tracked hours</small></div><div id="daily-chart" class="daily-chart"></div></div><div class="panel"><div class="panel-heading"><h2>Projects</h2><small>Share of tracked time</small></div><div id="project-chart"></div></div></div>
+      <div class="panel detail-panel"><div class="panel-heading"><h2>Detailed entries</h2><small id="report-entry-count"></small></div><div id="report-entries"></div></div>
+    </section>
+    <section class="content page hidden" id="projects-page">
+      <div class="page-heading"><div><h1>Projects</h1><p>Organize the work you track.</p></div><button class="primary" id="new-project-button">＋ New project</button></div>
+      <div class="project-toolbar"><input id="project-search" type="search" placeholder="Search projects"><label><input type="checkbox" id="show-archived"> Show archived</label><span id="project-count"></span></div>
+      <div class="panel project-table"><div class="table-head"><span>PROJECT</span><span>CLIENT</span><span>STATUS</span><span></span></div><div id="projects-list"></div></div>
+    </section>
+  </main>
+  <div class="window-edge edge-n" data-edge="n" aria-hidden="true"></div><div class="window-edge edge-s" data-edge="s" aria-hidden="true"></div><div class="window-edge edge-e" data-edge="e" aria-hidden="true"></div><div class="window-edge edge-w" data-edge="w" aria-hidden="true"></div><div class="window-edge edge-ne" data-edge="ne" aria-hidden="true"></div><div class="window-edge edge-nw" data-edge="nw" aria-hidden="true"></div><div class="window-edge edge-se" data-edge="se" aria-hidden="true"></div><div class="window-edge edge-sw" data-edge="sw" aria-hidden="true"></div>
+  <dialog id="entry-dialog"><form method="dialog" id="entry-form"><div class="dialog-head"><h2 id="entry-dialog-title">Add time</h2><button type="button" class="icon-button close-dialog">×</button></div><label>Description<input id="entry-description" type="text" maxlength="500" placeholder="What did you work on?"></label><label>Project<select id="entry-project"><option value="">No project</option></select></label><div class="two-cols"><label>Start<input id="entry-start" type="datetime-local" required></label><label>End<input id="entry-end" type="datetime-local" required></label></div><p class="form-error" id="entry-error"></p><div class="dialog-actions"><button type="button" class="danger hidden" id="delete-entry">Delete</button><button type="button" class="secondary close-dialog">Cancel</button><button type="submit" class="primary">Save</button></div></form></dialog>
+  <dialog id="project-dialog"><form method="dialog" id="project-form"><div class="dialog-head"><h2 id="project-dialog-title">New project</h2><button type="button" class="icon-button close-dialog">×</button></div><label>Name<input id="project-name" type="text" maxlength="120" required></label><label>Client (optional)<input id="project-client" type="text" maxlength="120"></label><label>Color<input id="project-color" type="color" value="#344b5c"></label><label class="check-label hidden" id="archive-label"><input id="project-archived" type="checkbox"> Archived</label><p class="form-error" id="project-error"></p><div class="dialog-actions"><button type="button" class="secondary close-dialog">Cancel</button><button type="submit" class="primary">Save project</button></div></form></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

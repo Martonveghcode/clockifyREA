@@ -1,0 +1,30 @@
+# Local builds, scratch files, and backups
+/work/
+/dist/
+/build/
+*.spec
+
+# Python environments and caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Local databases and installation metadata
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+install.json
+qa-data/
+
+# Local credentials and editor/OS state
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
