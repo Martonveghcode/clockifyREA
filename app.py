@@ -24,7 +24,7 @@ WEB = ROOT / "web"
 SEED = ROOT / "projects.seed.json"
 APP_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share")) / "ClockifyLocal"
 DB = APP_DATA / "clockify-local.sqlite3"
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 
 
 def update_status():
