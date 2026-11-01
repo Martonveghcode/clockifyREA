@@ -6,7 +6,9 @@ A local Windows time tracker with timer, manual entries, project management, rep
 
 Run `powershell -ExecutionPolicy Bypass -File .\setup.ps1 -EnableStartup` to install the packaged app, create desktop and Start-menu shortcuts, and launch it automatically when signing in to Windows. Omit `-EnableStartup` on later updates to leave the current startup preference unchanged.
 
-The executable installs to `%LOCALAPPDATA%\Programs\clockifyREA\clockifyREA.exe`. Windows startup uses the `clockifyREA` shortcut in the current user's Startup folder. Remove that shortcut to disable automatic launch.
+The executable installs to `Projects\clockifyREA\clockifyREA.exe` under the Windows Desktop folder. Desktop, Start-menu, and Startup entries are shortcuts pointing to that executable; the full executable stays inside Projects. Pass `-InstallDirectory` to choose another installation folder. Existing Startup shortcuts are repointed during updates. Remove the Startup shortcut to disable automatic launch.
+
+The supplied transparent icon is embedded in the executable for Windows and the taskbar. Shortcuts use `clockifyREA.ico` alongside the executable. The original image and the Windows icon are kept in `assets/`.
 
 ## Compact and expanded views
 

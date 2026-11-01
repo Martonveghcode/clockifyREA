@@ -1,4 +1,8 @@
-param([switch]$NoShortcut, [switch]$EnableStartup)
+param(
+    [switch]$NoShortcut,
+    [switch]$EnableStartup,
+    [string]$InstallDirectory = (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Projects\clockifyREA')
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $built = Join-Path $root 'dist\clockifyREA.exe'
@@ -6,10 +10,14 @@ if (-not (Test-Path $built)) {
     & (Join-Path $root 'build_windows.ps1')
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $built)) { throw 'Executable build failed.' }
 }
-$installDir = Join-Path $env:LOCALAPPDATA 'Programs\clockifyREA'
+$sourceIcon = Join-Path $root 'assets\clockifyREA.ico'
+if (-not (Test-Path -LiteralPath $sourceIcon)) { throw 'The app icon is missing.' }
+$installDir = [IO.Path]::GetFullPath($InstallDirectory)
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 $installed = Join-Path $installDir 'clockifyREA.exe'
+$installedIcon = Join-Path $installDir 'clockifyREA.ico'
 Copy-Item -Force $built $installed
+Copy-Item -Force $sourceIcon $installedIcon
 @{source_dir=$root} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $installDir 'install.json') -Encoding utf8
 $shell = New-Object -ComObject WScript.Shell
 function Add-AppShortcut([string]$folder) {
@@ -18,7 +26,7 @@ function Add-AppShortcut([string]$folder) {
     $shortcut.TargetPath = $installed
     $shortcut.WorkingDirectory = $installDir
     $shortcut.Description = 'clockifyREA time tracker'
-    $shortcut.IconLocation = "$installed,0"
+    $shortcut.IconLocation = "$installedIcon,0"
     $shortcut.Save()
 }
 if (-not $NoShortcut) {
@@ -33,7 +41,10 @@ if (-not $NoShortcut) {
         }
     }
 }
-if ($EnableStartup) { Add-AppShortcut ([Environment]::GetFolderPath('Startup')) }
+$startupFolder = [Environment]::GetFolderPath('Startup')
+if ($EnableStartup -or (Test-Path -LiteralPath (Join-Path $startupFolder 'clockifyREA.lnk'))) {
+    Add-AppShortcut $startupFolder
+}
 Write-Host "Installed: $installed"
 Write-Host 'Launch from the desktop shortcut or run the executable.'
 Write-Host 'For browser reports, open http://127.0.0.1:8765 while the app is running.'

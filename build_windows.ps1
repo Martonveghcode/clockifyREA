@@ -13,6 +13,7 @@ if (-not (Test-Path $venvPython)) {
 if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
 & $venvPython -m PyInstaller --noconfirm --clean --onefile --windowed `
     --name clockifyREA `
+    --icon (Join-Path $root 'assets\clockifyREA.ico') `
     --distpath (Join-Path $root 'dist') `
     --workpath (Join-Path $buildRoot 'work') `
     --specpath $buildRoot `
