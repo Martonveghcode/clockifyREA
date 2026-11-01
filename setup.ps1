@@ -15,7 +15,8 @@ if (-not (Test-Path -LiteralPath $sourceIcon)) { throw 'The app icon is missing.
 $installDir = [IO.Path]::GetFullPath($InstallDirectory)
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 $installed = Join-Path $installDir 'clockifyREA.exe'
-$installedIcon = Join-Path $installDir 'clockifyREA.ico'
+$appVersion = (Get-Content -LiteralPath (Join-Path $root 'version.json') -Raw | ConvertFrom-Json).version
+$installedIcon = Join-Path $installDir "clockifyREA-$appVersion.ico"
 Copy-Item -Force $built $installed
 Copy-Item -Force $sourceIcon $installedIcon
 @{source_dir=$root} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $installDir 'install.json') -Encoding utf8
