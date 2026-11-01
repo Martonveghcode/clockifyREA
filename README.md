@@ -8,7 +8,7 @@ Run `powershell -ExecutionPolicy Bypass -File .\setup.ps1 -EnableStartup` to ins
 
 The executable installs to `Projects\clockifyREA\clockifyREA.exe` under the Windows Desktop folder. Desktop, Start-menu, and Startup entries are shortcuts pointing to that executable; the full executable stays inside Projects. Pass `-InstallDirectory` to choose another installation folder. Existing Startup shortcuts are repointed during updates. Remove the Startup shortcut to disable automatic launch.
 
-The supplied transparent icon is embedded in the executable for Windows and the taskbar. Shortcuts use `clockifyREA.ico` alongside the executable. The original image and the Windows icon are kept in `assets/`.
+The supplied transparent red R logo is embedded in the executable for Windows and the taskbar. Shortcuts use `clockifyREA-<version>.ico` alongside the executable so Windows refreshes the icon when it changes. The original PNG and the Windows icon are kept in `assets/`.
 
 ## Compact and expanded views
 
