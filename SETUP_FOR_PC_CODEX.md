@@ -6,4 +6,4 @@ The app is named clockifyREA. Its executable and icon are installed inside `Desk
 
 Keep the database at `%LOCALAPPDATA%\ClockifyLocal\clockify-local.sqlite3`; preserve it across updates. Do not import Clockify history or add the saved API key. No auto-tracker is present.
 
-Build with `build_windows.ps1` if `dist\clockifyREA.exe` is missing. The interface has no update banner.
+Build with `build_windows.ps1 -Check` if `dist\clockifyREA.exe` is missing. Version 3 uses Rust and a WebAssembly interface, with Edge WebView2 for the desktop window. Rust/MSVC and C++ build tools are needed only for building. The interface has no update banner. Test with `--db work\test-data\clockify-local.sqlite3` to avoid touching live records.

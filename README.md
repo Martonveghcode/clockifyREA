@@ -1,6 +1,6 @@
 # clockifyREA
 
-A local Windows time tracker with timer, manual entries, project management, reports and CSV export.
+A local Windows time tracker with timer, manual entries, project management, reports and CSV export. Version 3 ports the server, database operations, desktop window and interface logic to Rust. The interface compiles to WebAssembly and retains the existing HTML/CSS design. A small JavaScript loader and generated `wasm-bindgen` browser bindings are required to run WebAssembly; there is no handwritten JavaScript application or Python runtime.
 
 ## Install or update
 
@@ -28,6 +28,14 @@ While the app is open, the same interface is available at `http://127.0.0.1:8765
 
 ## Development
 
-`build_windows.ps1` builds `dist\clockifyREA.exe` with Python 3.11, PyInstaller 6.21.0 and pywebview 6.0. Build dependencies and temporary files are in `work`. Run `python -m unittest discover -s tests -v` for backend and launch-position checks. `python app.py --no-browser --port 8766` starts a test backend; set `LOCALAPPDATA` to an isolated test folder before testing writes.
+Install Rust 1.90 or newer (MSVC toolchain), Visual Studio C++ build tools with a Windows SDK, and Microsoft Edge WebView2 Runtime. WebView2 is normally already available on Windows 10/11. The packaged executable requires WebView2 but does not require Rust, Python, Node.js or an internet connection to run.
 
-The pre-update executable, source and a consistent SQLite backup are in `work\backup-before-clockifyREA`.
+Run `powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -Check` to compile the WebAssembly interface, embed it with the HTML/CSS, run formatting/tests/Clippy, and build `dist\clockifyREA.exe`. The script adds the Rust WebAssembly target and downloads the pinned official `wasm-bindgen` CLI into `work\tools`. The first build needs internet access. Dependencies are pinned in `Cargo.lock`; generated browser bindings and build artifacts are ignored by Git. `setup.ps1` continues to install the executable and shortcuts.
+
+After building, run `cargo test --locked -p clockifyREA -p clockify-model` for database, HTTP and desktop geometry tests. Run `smoke_windows.ps1` for an isolated packaged-executable check. GitHub Actions runs these checks on Windows and uploads the executable as an artifact.
+
+For an isolated development server, use `dist\clockifyREA.exe --no-browser --port 8766 --db work\test-data\clockify-local.sqlite3`. `--web-only` opens the interface in the default browser; the default mode opens the frameless desktop window. Closing the desktop window stops its server. Use Ctrl+C to stop a console development server. On non-Windows systems the browser server can be compiled, while native desktop integration is Windows-specific.
+
+The Rust database code opens the original SQLite schema directly. No migration, time-history import or live-data reset is required. Running timers, IDs, colors, clients, archived status and hidden billing flags survive the update. Only an empty projects table receives the original 18 seeds. Reports and CSV exports use all stored entries, including history beyond the old 500-entry limit. Tests use temporary databases and never access the live database.
+
+Source layout: `src/` contains the native server, SQLite and Windows shell; `client/` contains the Rust WebAssembly interface; `shared/` contains typed records and formatting/export helpers; `web/` contains the retained HTML/CSS and generated `pkg/` assets. Build the client before using `cargo run` or native Cargo checks, because its generated assets are embedded at compile time.

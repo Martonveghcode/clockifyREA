@@ -2,11 +2,10 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $exe = Join-Path $root 'dist\clockifyREA.exe'
 if (-not (Test-Path $exe)) { throw 'Build the executable first.' }
-$originalLocalAppData = $env:LOCALAPPDATA
-try {
-    $env:LOCALAPPDATA = Join-Path $root 'work\smoke-data'
-    $process = Start-Process -FilePath $exe -ArgumentList @('--no-browser','--port','8768') -WindowStyle Hidden -PassThru
-} finally { $env:LOCALAPPDATA = $originalLocalAppData }
+$smokeDir = Join-Path $root ('work\smoke-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+$smokeDb = Join-Path $smokeDir 'clockify-local.sqlite3'
+$process = Start-Process -FilePath $exe -ArgumentList @('--no-browser','--port','8768','--db',('"' + $smokeDb + '"')) -WindowStyle Hidden -PassThru
 try {
     $ok = $false
     for ($i = 0; $i -lt 30; $i++) {
@@ -24,6 +23,17 @@ try {
         }
     }
     if (-not $ok) { throw 'Executable did not start its localhost server.' }
+    $headers = @{'X-Clockify-Local'='1'}
+    $timer = Invoke-RestMethod 'http://127.0.0.1:8768/api/timer/start' -Method Post -Headers $headers -ContentType 'application/json' -Body '{"description":"Packaged Rust smoke test"}'
+    $state = Invoke-RestMethod 'http://127.0.0.1:8768/api/state'
+    if ($state.entries.Count -ne 1 -or $null -ne $state.entries[0].end_utc) { throw 'Packaged timer did not start.' }
+    Invoke-RestMethod "http://127.0.0.1:8768/api/entries/$($timer.id)" -Method Put -Headers $headers -ContentType 'application/json' -Body '{"description":"Updated packaged timer"}' | Out-Null
+    Invoke-RestMethod 'http://127.0.0.1:8768/api/timer/stop' -Method Post -Headers $headers -ContentType 'application/json' -Body '{}' | Out-Null
+    $state = Invoke-RestMethod 'http://127.0.0.1:8768/api/state'
+    if ($state.entries[0].description -ne 'Updated packaged timer' -or $null -eq $state.entries[0].end_utc) { throw 'Packaged timer did not update and stop.' }
+    $wasm = Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:8768/pkg/clockify_client_bg.wasm'
+    if ($wasm.Headers['Content-Type'] -notmatch 'application/wasm' -or $wasm.RawContentLength -lt 1000) { throw 'Embedded WebAssembly interface is missing.' }
+    Write-Host 'Packaged timer lifecycle and embedded WebAssembly smoke tests passed.'
 } finally {
-    if ($process -and -not $process.HasExited) { taskkill /T /F /PID $process.Id | Out-Null }
+    if ($process -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force }
 }

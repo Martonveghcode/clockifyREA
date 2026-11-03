@@ -2,6 +2,8 @@
 /work/
 /dist/
 /build/
+/target/
+/web/pkg/
 *.spec
 
 # Python environments and caches

@@ -1,0 +1,76 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Project {
+    pub id: i64,
+    pub name: String,
+    pub color: String,
+    pub archived: i64,
+    pub billable: i64,
+    pub client: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Entry {
+    pub id: i64,
+    pub description: String,
+    pub project_id: Option<i64>,
+    pub start_utc: String,
+    pub end_utc: Option<String>,
+    pub billable: i64,
+    pub created_utc: String,
+    pub project_name: Option<String>,
+    pub project_color: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct State {
+    pub projects: Vec<Project>,
+    pub entries: Vec<Entry>,
+    pub now: String,
+}
+
+pub fn hms(seconds: i64) -> String {
+    let n = seconds.max(0);
+    format!("{:02}:{:02}:{:02}", n / 3600, n % 3600 / 60, n % 60)
+}
+
+pub fn hm(seconds: i64) -> String {
+    let n = seconds.max(0) / 60;
+    format!("{}h {:02}m", n / 60, n % 60)
+}
+
+pub fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+pub fn csv_cell(value: &str) -> String {
+    let prefix = if value
+        .trim_start_matches([' ', '\t', '\r', '\n'])
+        .starts_with(['=', '+', '-', '@'])
+    {
+        "'"
+    } else {
+        ""
+    };
+    format!("\"{prefix}{}\"", value.replace('"', "\"\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn formatting_and_export_escape_untrusted_text() {
+        assert_eq!(hms(3661), "01:01:01");
+        assert_eq!(hm(-1), "0h 00m");
+        assert_eq!(escape("<a>\"&'"), "&lt;a&gt;&quot;&amp;&#39;");
+        assert_eq!(csv_cell("=SUM(A1)"), "\"'=SUM(A1)\"");
+        assert_eq!(csv_cell("\t+cmd"), "\"'\t+cmd\"");
+        assert_eq!(csv_cell("a,\"b"), "\"a,\"\"b\"");
+    }
+}

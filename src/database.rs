@@ -1,0 +1,231 @@
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
+use clockify_model::{Entry, Project, State};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::{path::Path, time::Duration};
+
+pub fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+pub fn instant(value: &Value) -> Result<String> {
+    let s = value.as_str().context("A date and time are required")?;
+    Ok(DateTime::parse_from_rfc3339(s)
+        .context("Date and time must include a valid timezone")?
+        .with_timezone(&Utc)
+        .to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let con = Connection::open(path)?;
+    con.busy_timeout(Duration::from_secs(15))?;
+    con.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS projects (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            color TEXT NOT NULL DEFAULT '#03A9F4', archived INTEGER NOT NULL DEFAULT 0,
+            billable INTEGER NOT NULL DEFAULT 0, client TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS entries (
+            id INTEGER PRIMARY KEY, description TEXT NOT NULL DEFAULT '',
+            project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+            start_utc TEXT NOT NULL, end_utc TEXT, billable INTEGER NOT NULL DEFAULT 0,
+            created_utc TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_entries_start ON entries(start_utc DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_one_running ON entries((1)) WHERE end_utc IS NULL;",
+    )?;
+    if con.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get::<_, i64>(0))? == 0 {
+        let seeds: Vec<Value> = serde_json::from_str(include_str!("../projects.seed.json"))?;
+        let tx = con.unchecked_transaction()?;
+        for p in seeds {
+            tx.execute("INSERT OR IGNORE INTO projects(name,color,archived,billable,client) VALUES(?,?,?,?,?)",
+                params![p["name"].as_str(), p["color"].as_str(), flag(&p["archived"]), flag(&p["billable"]), p["client"].as_str().unwrap_or("")])?;
+        }
+        tx.commit()?;
+    }
+    Ok(con)
+}
+
+pub fn state(con: &Connection) -> Result<State> {
+    let projects = con.prepare("SELECT id,name,color,archived,billable,client FROM projects ORDER BY archived,name COLLATE NOCASE")?
+        .query_map([], |r| Ok(Project { id:r.get(0)?, name:r.get(1)?, color:r.get(2)?, archived:r.get(3)?, billable:r.get(4)?, client:r.get(5)? }))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Include every record so reports and exports never silently omit older history.
+    let entries = con.prepare("SELECT e.id,e.description,e.project_id,e.start_utc,e.end_utc,e.billable,e.created_utc,p.name,p.color FROM entries e LEFT JOIN projects p ON p.id=e.project_id ORDER BY e.start_utc DESC,e.id DESC")?
+        .query_map([], |r| Ok(Entry { id:r.get(0)?, description:r.get(1)?, project_id:r.get(2)?, start_utc:r.get(3)?, end_utc:r.get(4)?, billable:r.get(5)?, created_utc:r.get(6)?, project_name:r.get(7)?, project_color:r.get(8)? }))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(State {
+        projects,
+        entries,
+        now: now(),
+    })
+}
+
+fn flag(v: &Value) -> i64 {
+    i64::from(v.as_bool().unwrap_or_else(|| v.as_i64().unwrap_or(0) != 0))
+}
+fn text(v: &Value, max: usize, trim: bool) -> Result<String> {
+    let s = v.as_str().context("Expected text")?;
+    Ok(if trim { s.trim() } else { s }.chars().take(max).collect())
+}
+fn description(p: &Value) -> Result<String> {
+    text(p.get("description").unwrap_or(&json!("")), 500, true)
+}
+fn project_id(con: &Connection, v: &Value) -> Result<Option<i64>> {
+    if v.is_null() || v == "" || v == 0 {
+        return Ok(None);
+    }
+    let id = v
+        .as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .context("Invalid project")?;
+    if !con.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)",
+        [id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        bail!("Project not found");
+    }
+    Ok(Some(id))
+}
+fn color(v: &Value) -> Result<String> {
+    let c = v.as_str().context("Invalid project color")?;
+    if c.len() != 7 || !c.starts_with('#') || !c.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit) {
+        bail!("Invalid project color");
+    }
+    Ok(c.to_owned())
+}
+
+pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Result<Value> {
+    let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let result = match (method, path) {
+        ("POST", "/api/timer/start") => {
+            let desc = description(p)?;
+            let pid = project_id(&tx, &p["project_id"])?;
+            let time = now();
+            tx.execute(
+                "UPDATE entries SET end_utc=? WHERE end_utc IS NULL",
+                [&time],
+            )?;
+            tx.execute("INSERT INTO entries(description,project_id,start_utc,billable,created_utc) VALUES(?,?,?,?,?)", params![desc,pid,time,flag(&p["billable"]),time])?;
+            json!({"id":tx.last_insert_rowid()})
+        }
+        ("POST", "/api/timer/stop") => {
+            tx.execute(
+                "UPDATE entries SET end_utc=? WHERE end_utc IS NULL",
+                [now()],
+            )?;
+            json!({"ok":true})
+        }
+        ("POST", "/api/entries") => {
+            let start = instant(&p["start"])?;
+            let end = instant(&p["end"])?;
+            if end <= start {
+                bail!("End must be after start");
+            }
+            tx.execute("INSERT INTO entries(description,project_id,start_utc,end_utc,billable,created_utc) VALUES(?,?,?,?,?,?)", params![description(p)?,project_id(&tx,&p["project_id"])?,start,end,flag(&p["billable"]),now()])?;
+            json!({"id":tx.last_insert_rowid()})
+        }
+        ("POST", "/api/projects") => {
+            let name = text(&p["name"], 120, true)?;
+            if name.is_empty() {
+                bail!("Project name is required");
+            }
+            tx.execute(
+                "INSERT INTO projects(name,color,client,billable,archived) VALUES(?,?,?,?,?)",
+                params![
+                    name,
+                    color(p.get("color").unwrap_or(&json!("#03A9F4")))?,
+                    text(p.get("client").unwrap_or(&json!("")), 120, false)?,
+                    flag(&p["billable"]),
+                    flag(&p["archived"])
+                ],
+            )?;
+            json!({"id":tx.last_insert_rowid()})
+        }
+        ("PUT" | "DELETE", _) if path.starts_with("/api/entries/") => {
+            let id: i64 = path
+                .trim_start_matches("/api/entries/")
+                .parse()
+                .context("Invalid entry")?;
+            let old=tx.query_row("SELECT description,project_id,start_utc,end_utc,billable FROM entries WHERE id=?",[id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,i64>(4)?))).optional()?.context("Entry not found")?;
+            if method == "DELETE" {
+                tx.execute("DELETE FROM entries WHERE id=?", [id])?;
+            } else {
+                let start = if let Some(v) = p.get("start") {
+                    instant(v)?
+                } else {
+                    old.2
+                };
+                let end = if let Some(v) = p.get("end").filter(|v| !v.is_null()) {
+                    Some(instant(v)?)
+                } else {
+                    old.3
+                };
+                if end.as_ref().is_some_and(|e| e <= &start) {
+                    bail!("End must be after start");
+                }
+                let desc = if p.get("description").is_some() {
+                    description(p)?
+                } else {
+                    old.0
+                };
+                let pid = if let Some(v) = p.get("project_id") {
+                    project_id(&tx, v)?
+                } else {
+                    old.1
+                };
+                let bill = p.get("billable").map(flag).unwrap_or(old.4);
+                tx.execute("UPDATE entries SET description=?,project_id=?,start_utc=?,end_utc=?,billable=? WHERE id=?",params![desc,pid,start,end,bill,id])?;
+            }
+            json!({"ok":true})
+        }
+        ("PUT", _) if path.starts_with("/api/projects/") => {
+            let id: i64 = path
+                .trim_start_matches("/api/projects/")
+                .parse()
+                .context("Invalid project")?;
+            let old = state(&tx)?
+                .projects
+                .into_iter()
+                .find(|x| x.id == id)
+                .context("Project not found")?;
+            let name = if let Some(v) = p.get("name") {
+                text(v, 120, true)?
+            } else {
+                old.name
+            };
+            if name.is_empty() {
+                bail!("Project name is required");
+            }
+            let c = if let Some(v) = p.get("color") {
+                color(v)?
+            } else {
+                old.color
+            };
+            let client = if let Some(v) = p.get("client") {
+                text(v, 120, false)?
+            } else {
+                old.client
+            };
+            tx.execute(
+                "UPDATE projects SET name=?,color=?,archived=?,billable=?,client=? WHERE id=?",
+                params![
+                    name,
+                    c,
+                    p.get("archived").map(flag).unwrap_or(old.archived),
+                    p.get("billable").map(flag).unwrap_or(old.billable),
+                    client,
+                    id
+                ],
+            )?;
+            json!({"ok":true})
+        }
+        _ => bail!("Not found"),
+    };
+    tx.commit()?;
+    Ok(result)
+}

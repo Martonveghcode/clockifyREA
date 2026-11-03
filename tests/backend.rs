@@ -1,0 +1,339 @@
+use clockify_local::{
+    database,
+    desktop::{self, Bounds, Monitor},
+    server,
+};
+use serde_json::{json, Value};
+use std::{
+    io::{Read, Write},
+    net::TcpStream,
+    path::Path,
+    time::Duration,
+};
+
+fn scratch() -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("work")
+        .join("tests");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::tempdir_in(root).unwrap()
+}
+
+fn call(port: u16, method: &str, path: &str, p: Value, extra: &str) -> (u16, Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let raw = p.to_string();
+    write!(stream,"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-Clockify-Local: 1\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{raw}",raw.len()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap())
+}
+fn db(path: &Path) -> rusqlite::Connection {
+    database::open(path).unwrap()
+}
+
+#[test]
+fn timer_lifecycle_is_atomic_and_validated() {
+    let dir = scratch();
+    let mut con = db(&dir.path().join("db.sqlite3"));
+    let initial = database::state(&con).unwrap();
+    assert_eq!(initial.projects.len(), 18);
+    assert!(initial.entries.is_empty());
+    let pid = initial.projects[0].id;
+    let first = database::mutate(
+        &mut con,
+        "POST",
+        "/api/timer/start",
+        &json!({"description":" Study ","project_id":pid}),
+    )
+    .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert!(database::mutate(
+        &mut con,
+        "POST",
+        "/api/timer/start",
+        &json!({"project_id":99999})
+    )
+    .is_err());
+    assert_eq!(
+        database::state(&con)
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|e| e.end_utc.is_none())
+            .count(),
+        1
+    );
+    database::mutate(
+        &mut con,
+        "PUT",
+        &format!("/api/entries/{first}"),
+        &json!({"description":"Study maths"}),
+    )
+    .unwrap();
+    database::mutate(
+        &mut con,
+        "POST",
+        "/api/timer/start",
+        &json!({"description":"Next"}),
+    )
+    .unwrap();
+    let state = database::state(&con).unwrap();
+    assert_eq!(
+        state.entries.iter().filter(|e| e.end_utc.is_none()).count(),
+        1
+    );
+    assert!(state
+        .entries
+        .iter()
+        .find(|e| e.id == first)
+        .unwrap()
+        .end_utc
+        .is_some());
+    database::mutate(&mut con, "POST", "/api/timer/stop", &json!({})).unwrap();
+    assert!(database::state(&con)
+        .unwrap()
+        .entries
+        .iter()
+        .all(|e| e.end_utc.is_some()));
+}
+
+#[test]
+fn legacy_data_and_hidden_billing_survive_edits() {
+    let dir = scratch();
+    let path = dir.path().join("legacy.sqlite3");
+    // The original Python schema and SQLite values, including a live timer.
+    let con = rusqlite::Connection::open(&path).unwrap();
+    con.execute_batch("CREATE TABLE projects(id INTEGER PRIMARY KEY,name TEXT NOT NULL COLLATE NOCASE UNIQUE,color TEXT NOT NULL DEFAULT '#03A9F4',archived INTEGER NOT NULL DEFAULT 0,billable INTEGER NOT NULL DEFAULT 0,client TEXT NOT NULL DEFAULT '');CREATE TABLE entries(id INTEGER PRIMARY KEY,description TEXT NOT NULL DEFAULT '',project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,start_utc TEXT NOT NULL,end_utc TEXT,billable INTEGER NOT NULL DEFAULT 0,created_utc TEXT NOT NULL);INSERT INTO projects VALUES(42,'Original','#c8215a',0,1,'Client');INSERT INTO entries VALUES(77,'Existing timer',42,'2026-10-27T12:00:00Z',NULL,1,'2026-10-27T12:00:00Z');").unwrap();
+    drop(con);
+    let mut con = db(&path);
+    let state = database::state(&con).unwrap();
+    assert_eq!(state.projects.len(), 1);
+    assert_eq!(state.projects[0].id, 42);
+    assert_eq!(state.entries[0].id, 77);
+    assert!(state.entries[0].end_utc.is_none());
+    database::mutate(
+        &mut con,
+        "PUT",
+        "/api/entries/77",
+        &json!({"description":"Updated"}),
+    )
+    .unwrap();
+    database::mutate(
+        &mut con,
+        "PUT",
+        "/api/projects/42",
+        &json!({"name":"Renamed","archived":true}),
+    )
+    .unwrap();
+    let state = database::state(&con).unwrap();
+    assert_eq!(state.entries[0].billable, 1);
+    assert_eq!(state.projects[0].billable, 1);
+    assert_eq!(state.projects[0].color, "#c8215a");
+    assert_eq!(state.projects[0].client, "Client");
+    drop(con);
+    let state = database::state(&db(&path)).unwrap();
+    assert_eq!(state.entries[0].description, "Updated");
+    assert_eq!(state.projects.len(), 1);
+}
+
+#[test]
+fn manual_entries_projects_validation_and_complete_history() {
+    let dir = scratch();
+    let mut con = db(&dir.path().join("data.sqlite3"));
+    for p in [
+        json!({"start":"2026-10-27T12:00:00Z","end":"2026-10-27T11:00:00Z"}),
+        json!({"start":"2026-10-27T12:00:00","end":"2026-10-27T13:00:00Z"}),
+        json!({"start":42,"end":null}),
+    ] {
+        assert!(database::mutate(&mut con, "POST", "/api/entries", &p).is_err());
+    }
+    let p = json!({"description":"Physics","start":"2026-10-27T12:00:00+01:00","end":"2026-10-27T13:00:00+01:00"});
+    let id = database::mutate(&mut con, "POST", "/api/entries", &p).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        database::state(&con).unwrap().entries[0].start_utc,
+        "2026-10-27T11:00:00Z"
+    );
+    database::mutate(
+        &mut con,
+        "DELETE",
+        &format!("/api/entries/{id}"),
+        &json!({}),
+    )
+    .unwrap();
+    assert!(database::state(&con).unwrap().entries.is_empty());
+    let id = database::mutate(
+        &mut con,
+        "POST",
+        "/api/projects",
+        &json!({"name":"New project","color":"#123ABC"}),
+    )
+    .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert!(database::mutate(
+        &mut con,
+        "POST",
+        "/api/projects",
+        &json!({"name":"new PROJECT"})
+    )
+    .is_err());
+    assert!(database::mutate(
+        &mut con,
+        "PUT",
+        &format!("/api/projects/{id}"),
+        &json!({"color":"red;display:none"})
+    )
+    .is_err());
+    for _ in 0..501 {
+        database::mutate(&mut con, "POST", "/api/entries", &p).unwrap();
+    }
+    assert_eq!(database::state(&con).unwrap().entries.len(), 501);
+}
+
+#[test]
+fn http_contract_and_origin_guards() {
+    let dir = scratch();
+    let s = server::start(0, &dir.path().join("data.sqlite3"), None, dir.path().into()).unwrap();
+    assert_eq!(
+        call(s.port, "GET", "/api/state", json!({}), "").1["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        18
+    );
+    assert_eq!(
+        call(s.port, "GET", "/api/health", json!({}), "").1["version"],
+        "3.0.0"
+    );
+    assert_eq!(
+        call(
+            s.port,
+            "POST",
+            "/api/projects",
+            json!({"name":"blocked"}),
+            "Origin: https://evil.example\r\n"
+        )
+        .0,
+        403
+    );
+    assert_eq!(call(s.port, "POST", "/api/entries", json!([]), "").0, 400);
+    assert_eq!(
+        call(
+            s.port,
+            "POST",
+            "/api/projects",
+            json!({"name":"x".repeat(100001)}),
+            ""
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        call(s.port, "GET", "/api/window", json!({}), "").1["desktop"],
+        false
+    );
+    assert_eq!(
+        call(s.port, "POST", "/api/window/close", json!({}), "").0,
+        400
+    );
+    assert_eq!(call(s.port, "GET", "/not-found", json!({}), "").0, 404);
+    let mut joins = vec![];
+    for i in 0..8 {
+        let port = s.port;
+        joins.push(std::thread::spawn(move || {
+            call(
+                port,
+                "POST",
+                "/api/timer/start",
+                json!({"description":format!("Concurrent {i}")}),
+                "",
+            )
+            .0
+        }));
+    }
+    for j in joins {
+        assert_eq!(j.join().unwrap(), 200);
+    }
+    let state = call(s.port, "GET", "/api/state", json!({}), "").1;
+    assert_eq!(
+        state["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["end_utc"].is_null())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn launch_geometry_and_exclusive_instance_lock() {
+    assert!(Bounds::parse(&json!({"x":i32::MIN,"y":0,"width":400,"height":620})).is_err());
+    let screens = [
+        Monitor {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1400,
+            primary: true,
+        },
+        Monitor {
+            left: 2560,
+            top: -662,
+            right: 3640,
+            bottom: 1218,
+            primary: false,
+        },
+    ];
+    assert_eq!(
+        desktop::launch_bounds(&screens, true),
+        Bounds {
+            x: 2566,
+            y: 582,
+            width: 400,
+            height: 620
+        }
+    );
+    let b = Bounds {
+        x: 2566,
+        y: 582,
+        width: 400,
+        height: 620,
+    };
+    let r = desktop::resized_bounds(b, 500, 500, "nw").unwrap();
+    assert_eq!((r.width, r.height), (320, 380));
+    assert_eq!(
+        (r.x + r.width, r.y + r.height),
+        (b.x + b.width, b.y + b.height)
+    );
+    assert!(desktop::resized_bounds(b, 1, 1, "bad").is_err());
+    let screen = Monitor {
+        left: -800,
+        top: 0,
+        right: 0,
+        bottom: 560,
+        primary: true,
+    };
+    for compact in [true, false] {
+        let r = desktop::launch_bounds(&[screen], compact);
+        assert!(
+            r.x >= screen.left
+                && r.y >= screen.top
+                && r.x + r.width <= screen.right
+                && r.y + r.height <= screen.bottom
+        );
+    }
+    let dir = scratch();
+    let first = desktop::instance_lock(dir.path()).unwrap().unwrap();
+    assert!(desktop::instance_lock(dir.path()).unwrap().is_none());
+    drop(first);
+    assert!(desktop::instance_lock(dir.path()).unwrap().is_some());
+}

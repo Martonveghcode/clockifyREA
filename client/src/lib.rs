@@ -1,0 +1,1011 @@
+use clockify_model::{csv_cell, escape as esc, hm, hms, Entry, Project, State};
+use gloo_net::http::RequestBuilder;
+use js_sys::{Array, Date};
+use serde_json::{json, Value};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
+use wasm_bindgen::{prelude::*, JsCast};
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{
+    Element, Event, HtmlAnchorElement, HtmlButtonElement, HtmlDialogElement, HtmlInputElement,
+    HtmlSelectElement, PointerEvent,
+};
+
+#[derive(Default)]
+struct Ui {
+    state: State,
+    page: String,
+    entry: Option<i64>,
+    project: Option<i64>,
+    toast: u64,
+    edit: u64,
+    desktop: bool,
+    resize: Option<Gesture>,
+}
+#[derive(Clone)]
+struct Gesture {
+    id: i32,
+    x: i32,
+    y: i32,
+    scale: f64,
+    edge: String,
+    start: Value,
+    dx: i32,
+    dy: i32,
+    pending: bool,
+    queued: bool,
+    finished: bool,
+}
+thread_local! { static UI:RefCell<Ui>=RefCell::new(Ui::default()); }
+fn win() -> web_sys::Window {
+    web_sys::window().unwrap()
+}
+fn doc() -> web_sys::Document {
+    win().document().unwrap()
+}
+fn el(id: &str) -> Element {
+    doc()
+        .get_element_by_id(id)
+        .unwrap_or_else(|| panic!("Missing element {id}"))
+}
+fn text(id: &str, s: &str) {
+    el(id).set_text_content(Some(s));
+}
+fn html(id: &str, s: &str) {
+    el(id).set_inner_html(s);
+}
+fn val(id: &str) -> String {
+    let e = el(id);
+    if let Some(i) = e.dyn_ref::<HtmlInputElement>() {
+        i.value()
+    } else {
+        e.unchecked_ref::<HtmlSelectElement>().value()
+    }
+}
+fn set_val(id: &str, s: &str) {
+    let e = el(id);
+    if let Some(i) = e.dyn_ref::<HtmlInputElement>() {
+        i.set_value(s)
+    } else {
+        e.unchecked_ref::<HtmlSelectElement>().set_value(s)
+    }
+}
+fn checked(id: &str) -> bool {
+    el(id).unchecked_ref::<HtmlInputElement>().checked()
+}
+fn set_checked(id: &str, b: bool) {
+    el(id).unchecked_ref::<HtmlInputElement>().set_checked(b)
+}
+fn class(e: &Element, name: &str, on: bool) {
+    let _ = if on {
+        e.class_list().add_1(name)
+    } else {
+        e.class_list().remove_1(name)
+    };
+}
+fn disabled(id: &str, on: bool) {
+    el(id).unchecked_ref::<HtmlButtonElement>().set_disabled(on)
+}
+fn dialog(id: &str, open: bool) {
+    let d = el(id);
+    let d = d.unchecked_ref::<HtmlDialogElement>();
+    if open {
+        let _ = d.show_modal();
+    } else {
+        d.close();
+    }
+}
+fn each(selector: &str, mut f: impl FnMut(Element)) {
+    if let Ok(nodes) = doc().query_selector_all(selector) {
+        for i in 0..nodes.length() {
+            if let Some(n) = nodes.item(i) {
+                if let Ok(e) = n.dyn_into::<Element>() {
+                    f(e)
+                }
+            }
+        }
+    }
+}
+fn date(s: &str) -> Date {
+    Date::new(&JsValue::from_str(s))
+}
+fn local_key(d: &Date) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        d.get_full_year(),
+        d.get_month() + 1,
+        d.get_date()
+    )
+}
+fn local_input(d: &Date) -> String {
+    format!(
+        "{}T{:02}:{:02}",
+        local_key(d),
+        d.get_hours(),
+        d.get_minutes()
+    )
+}
+fn time(s: &str) -> String {
+    let d = date(s);
+    format!("{:02}:{:02}", d.get_hours(), d.get_minutes())
+}
+fn short_date(s: &str) -> String {
+    let d = date(&format!("{s}T12:00:00"));
+    format!(
+        "{} {}",
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            [d.get_month() as usize],
+        d.get_date()
+    )
+}
+fn long_date(s: &str) -> String {
+    let today = Date::new_0();
+    let yesterday = Date::new(&JsValue::from_f64(today.get_time() - 86400000.0));
+    if s == local_key(&today) {
+        "Today".into()
+    } else if s == local_key(&yesterday) {
+        "Yesterday".into()
+    } else {
+        let d = date(&format!("{s}T12:00:00"));
+        format!(
+            "{}, {}",
+            [
+                "Sunday",
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday"
+            ][d.get_day() as usize],
+            short_date(s)
+        )
+    }
+}
+fn seconds(e: &Entry) -> i64 {
+    ((e.end_utc
+        .as_deref()
+        .map(|s| date(s).get_time())
+        .unwrap_or_else(Date::now)
+        - date(&e.start_utc).get_time())
+        / 1000.0)
+        .round()
+        .max(0.0) as i64
+}
+fn project(state: &State, id: Option<i64>) -> Option<&Project> {
+    state.projects.iter().find(|p| Some(p.id) == id)
+}
+fn pid(id: &str) -> Value {
+    let s = val(id);
+    if s.is_empty() {
+        Value::Null
+    } else {
+        json!(s)
+    }
+}
+
+async fn api(path: &str, method: &str, body: Option<Value>) -> Result<Value, String> {
+    let req = RequestBuilder::new(path)
+        .method(method.parse().map_err(|_| "Invalid method")?)
+        .header("X-Clockify-Local", "1");
+    let response = if let Some(body) = body {
+        req.header("Content-Type", "application/json")
+            .body(body.to_string())
+            .map_err(|e| e.to_string())?
+            .send()
+            .await
+    } else {
+        req.send().await
+    }
+    .map_err(|e| e.to_string())?;
+    let data: Value = response.json().await.map_err(|e| e.to_string())?;
+    if !response.ok() {
+        Err(data["error"]
+            .as_str()
+            .unwrap_or("Request failed")
+            .to_owned())
+    } else {
+        Ok(data)
+    }
+}
+fn toast(s: &str) {
+    text("toast", s);
+    class(&el("toast"), "show", true);
+    let token = UI.with_borrow_mut(|u| {
+        u.toast += 1;
+        u.toast
+    });
+    spawn_local(async move {
+        gloo_timers::future::TimeoutFuture::new(3500).await;
+        if UI.with_borrow(|u| u.toast) == token {
+            class(&el("toast"), "show", false);
+        }
+    });
+}
+async fn refresh() -> Result<(), String> {
+    let v = api("/api/state", "GET", None).await?;
+    let state = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    UI.with_borrow_mut(|u| u.state = state);
+    render();
+    Ok(())
+}
+async fn save(path: &str, method: &str, p: Value) -> Result<(), String> {
+    api(path, method, Some(p)).await?;
+    refresh().await
+}
+fn options(s: &State, current: Option<i64>) -> String {
+    let mut out = "<option value=\"\">No project</option>".to_owned();
+    for p in &s.projects {
+        if p.archived == 0 || Some(p.id) == current {
+            out += &format!("<option value=\"{}\">{}</option>", p.id, esc(&p.name));
+        }
+    }
+    out
+}
+fn render_selectors(s: &State) {
+    let timer = val("timer-project");
+    let entry = val("entry-project");
+    html(
+        "timer-project",
+        &options(s, None).replacen("No project", "＋ Project", 1),
+    );
+    html("entry-project", &options(s, entry.parse().ok()));
+    set_val("timer-project", &timer);
+    set_val("entry-project", &entry);
+}
+fn update_timer() {
+    UI.with_borrow(|u| {
+        let running = u.state.entries.iter().find(|e| e.end_utc.is_none());
+        let b = el("timer-button");
+        let label = if running.is_some() {
+            "Stop timer"
+        } else {
+            "Start timer"
+        };
+        text(
+            "timer-button",
+            if running.is_some() { "STOP" } else { "START" },
+        );
+        class(&b, "running", running.is_some());
+        let _ = b.set_attribute("aria-label", label);
+        let _ = b.set_attribute("title", label);
+        text(
+            "timer-display",
+            &running
+                .map(|e| hms(seconds(e)))
+                .unwrap_or_else(|| "00:00:00".into()),
+        );
+        if let Some(e) = running {
+            if doc().active_element() != Some(el("timer-description")) {
+                set_val("timer-description", &e.description);
+            }
+            set_val(
+                "timer-project",
+                &e.project_id.map(|n| n.to_string()).unwrap_or_default(),
+            );
+        }
+        let now = Date::new_0();
+        // Calendar arithmetic preserves local midnight across DST and month boundaries.
+        let monday = Date::new_with_year_month_day(
+            now.get_full_year(),
+            now.get_month() as i32,
+            now.get_date() as i32 - ((now.get_day() + 6) % 7) as i32,
+        );
+        text(
+            "week-total",
+            &hms(u
+                .state
+                .entries
+                .iter()
+                .filter(|e| date(&e.start_utc).get_time() >= monday.get_time())
+                .map(seconds)
+                .sum()),
+        );
+        each("[data-running-id]", |node| {
+            if let Some(e) = node
+                .get_attribute("data-running-id")
+                .and_then(|id| u.state.entries.iter().find(|e| e.id.to_string() == id))
+            {
+                node.set_text_content(Some(&hms(seconds(e))))
+            }
+        });
+    });
+}
+fn render_entries(s: &State) {
+    if s.entries.is_empty() {
+        html(
+            "entries",
+            "<div class=\"empty\">No time tracked yet. Start the timer or add time manually.</div>",
+        );
+        return;
+    }
+    let mut groups: Vec<(String, Vec<&Entry>)> = Vec::new();
+    for e in &s.entries {
+        let k = local_key(&date(&e.start_utc));
+        if let Some((_, rows)) = groups.iter_mut().find(|(d, _)| d == &k) {
+            rows.push(e)
+        } else {
+            groups.push((k, vec![e]));
+        }
+    }
+    let mut out = String::new();
+    for (day, rows) in groups {
+        out += &format!(
+            "<div class=\"date-row\"><span>{}</span><span>{}</span></div>",
+            esc(&long_date(&day)),
+            hm(rows.iter().map(|e| seconds(e)).sum())
+        );
+        for e in rows {
+            let p = project(s, e.project_id);
+            let chip = p
+                .map(|p| {
+                    format!(
+                        "<i class=\"project-dot\" style=\"background:{}\"></i>{}",
+                        esc(&p.color),
+                        esc(&p.name)
+                    )
+                })
+                .unwrap_or_else(|| "<span class=\"muted\">No project</span>".into());
+            out+=&format!("<div class=\"entry-row\"><div class=\"entry-description {}\" title=\"{}\">{}</div><div class=\"project-chip\">{chip}</div><div class=\"entry-time\">{} – {}</div><div class=\"entry-duration\" {}>{}</div><div class=\"entry-actions\"><button class=\"icon-button\" data-action=\"continue\" data-id=\"{}\" title=\"Continue\">▶</button><button class=\"icon-button\" data-action=\"edit-entry\" data-id=\"{}\" title=\"Edit\">⋯</button></div></div>",if e.description.is_empty(){"muted"}else{""},esc(&e.description),esc(if e.description.is_empty(){"No description"}else{&e.description}),time(&e.start_utc),e.end_utc.as_deref().map(time).unwrap_or_else(||"Now".into()),if e.end_utc.is_none(){format!("data-running-id=\"{}\"",e.id)}else{String::new()},hms(seconds(e)),e.id,e.id);
+        }
+    }
+    html("entries", &out);
+}
+fn filtered(s: &State) -> Vec<&Entry> {
+    let from = val("report-from");
+    let to = val("report-to");
+    s.entries
+        .iter()
+        .filter(|e| {
+            let k = local_key(&date(&e.start_utc));
+            k >= from && k <= to
+        })
+        .collect()
+}
+fn render_reports(s: &State) {
+    let rows = filtered(s);
+    let total: i64 = rows.iter().map(|e| seconds(e)).sum();
+    let from = val("report-from");
+    let to = val("report-to");
+    let start = date(&format!("{from}T12:00:00"));
+    let end = date(&format!("{to}T12:00:00"));
+    let days = ((end.get_time() - start.get_time()) / 86400000.0)
+        .round()
+        .max(0.0) as i64
+        + 1;
+    text("stat-total", &hm(total));
+    text("stat-average", &hm(total / days));
+    text("stat-entries", &rows.len().to_string());
+    text(
+        "stat-projects",
+        &rows
+            .iter()
+            .filter_map(|e| e.project_id)
+            .collect::<BTreeSet<_>>()
+            .len()
+            .to_string(),
+    );
+    text("report-entry-count", &format!("{} entries", rows.len()));
+    let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
+    let mut by_project: BTreeMap<Option<i64>, i64> = BTreeMap::new();
+    for e in &rows {
+        *by_day.entry(local_key(&date(&e.start_utc))).or_default() += seconds(e);
+        *by_project.entry(e.project_id).or_default() += seconds(e);
+    }
+    let mut keys = Vec::new();
+    let d = start;
+    for _ in 0..366 {
+        if d.get_time() > end.get_time() || d.get_time().is_nan() {
+            break;
+        }
+        keys.push(local_key(&d));
+        d.set_date(d.get_date() + 1);
+    }
+    let step = keys.len().div_ceil(31).max(1);
+    let visible: Vec<_> = keys.iter().step_by(step).collect();
+    let max = visible
+        .iter()
+        .filter_map(|k| by_day.get(*k))
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(3600);
+    let chart=visible.iter().map(|k|{let n=by_day.get(*k).copied().unwrap_or(0);format!("<div class=\"day-bar-wrap\" title=\"{}: {}\"><div class=\"day-bar\" style=\"height:{}px\"></div><span class=\"day-label\">{}</span></div>",short_date(k),hm(n),(n as f64/max as f64*175.0).round().max(2.0),short_date(k))}).collect::<String>();
+    html(
+        "daily-chart",
+        if chart.is_empty() {
+            "<div class=\"empty\">Choose a date range.</div>"
+        } else {
+            &chart
+        },
+    );
+    let mut sorted: Vec<_> = by_project.into_iter().collect();
+    sorted.sort_by_key(|(_, n)| -n);
+    let chart=sorted.iter().map(|(id,n)|{let p=project(s,*id);format!("<div class=\"project-report-row\"><div class=\"project-report-label\"><span>{}</span><strong>{}</strong></div><div class=\"progress-track\"><div class=\"progress-bar\" style=\"width:{}%;background:{}\"></div></div></div>",esc(p.map(|p|p.name.as_str()).unwrap_or("No project")),hm(*n),if total>0{n*100/total}else{0},esc(p.map(|p|p.color.as_str()).unwrap_or("#aeb8c0")))}).collect::<String>();
+    html(
+        "project-chart",
+        if chart.is_empty() {
+            "<div class=\"empty\">No time tracked in this range.</div>"
+        } else {
+            &chart
+        },
+    );
+    let detail=rows.iter().map(|e|format!("<div class=\"detail-row\"><span>{}</span><span>{}</span><span>{} · {}</span><span>{}</span></div>",esc(if e.description.is_empty(){"No description"}else{&e.description}),esc(project(s,e.project_id).map(|p|p.name.as_str()).unwrap_or("No project")),short_date(&local_key(&date(&e.start_utc))),time(&e.start_utc),hm(seconds(e)))).collect::<String>();
+    html(
+        "report-entries",
+        if detail.is_empty() {
+            "<div class=\"empty\">No entries in this range.</div>"
+        } else {
+            &detail
+        },
+    );
+}
+fn render_projects(s: &State) {
+    let query = val("project-search").to_lowercase();
+    let archived = checked("show-archived");
+    let rows: Vec<_> = s
+        .projects
+        .iter()
+        .filter(|p| (archived || p.archived == 0) && p.name.to_lowercase().contains(&query))
+        .collect();
+    text("project-count", &format!("{} projects", rows.len()));
+    let out=rows.iter().map(|p|format!("<div class=\"project-row\"><div class=\"project-name\"><i class=\"project-dot\" style=\"background:{}\"></i>{}</div><div class=\"client\">{}</div><div class=\"status-pill {}\">{}</div><button class=\"icon-button\" data-action=\"edit-project\" data-id=\"{}\" title=\"Edit\">⋯</button></div>",esc(&p.color),esc(&p.name),esc(if p.client.is_empty(){"—"}else{&p.client}),if p.archived!=0{"archived"}else{""},if p.archived!=0{"Archived"}else{"Active"},p.id)).collect::<String>();
+    html(
+        "projects-list",
+        if out.is_empty() {
+            "<div class=\"empty\">No projects found.</div>"
+        } else {
+            &out
+        },
+    );
+}
+fn render() {
+    UI.with_borrow(|u| {
+        render_selectors(&u.state);
+        render_entries(&u.state);
+        render_reports(&u.state);
+        render_projects(&u.state);
+    });
+    update_timer();
+}
+
+fn navigate(page: &str) {
+    UI.with_borrow_mut(|u| u.page = page.into());
+    each(".page", |e| {
+        class(&e, "hidden", e.id() != format!("{page}-page"))
+    });
+    each(".nav-item", |e| {
+        let active = e.get_attribute("data-page").as_deref() == Some(page);
+        class(&e, "selected", active);
+        let _ = e.set_attribute("aria-current", if active { "page" } else { "false" });
+    });
+    if page == "reports" {
+        UI.with_borrow(|u| render_reports(&u.state));
+    }
+}
+fn open_entry(entry: Option<Entry>) {
+    UI.with_borrow_mut(|u| u.entry = entry.as_ref().map(|e| e.id));
+    text(
+        "entry-dialog-title",
+        if entry.is_some() {
+            "Edit time entry"
+        } else {
+            "Add time manually"
+        },
+    );
+    set_val(
+        "entry-description",
+        entry.as_ref().map(|e| e.description.as_str()).unwrap_or(""),
+    );
+    let id = entry.as_ref().and_then(|e| e.project_id);
+    UI.with_borrow(|u| html("entry-project", &options(&u.state, id)));
+    set_val(
+        "entry-project",
+        &id.map(|n| n.to_string()).unwrap_or_default(),
+    );
+    let now = Date::new_0();
+    set_val(
+        "entry-start",
+        &local_input(
+            &entry
+                .as_ref()
+                .map(|e| date(&e.start_utc))
+                .unwrap_or_else(|| Date::new(&JsValue::from_f64(now.get_time() - 3600000.0))),
+        ),
+    );
+    set_val(
+        "entry-end",
+        &entry
+            .as_ref()
+            .map(|e| {
+                e.end_utc
+                    .as_deref()
+                    .map(|s| local_input(&date(s)))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_else(|| local_input(&now)),
+    );
+    el("entry-end")
+        .unchecked_ref::<HtmlInputElement>()
+        .set_required(entry.as_ref().is_none_or(|e| e.end_utc.is_some()));
+    class(&el("delete-entry"), "hidden", entry.is_none());
+    text("entry-error", "");
+    dialog("entry-dialog", true);
+}
+fn open_project(p: Option<Project>) {
+    UI.with_borrow_mut(|u| u.project = p.as_ref().map(|p| p.id));
+    text(
+        "project-dialog-title",
+        if p.is_some() {
+            "Edit project"
+        } else {
+            "New project"
+        },
+    );
+    set_val(
+        "project-name",
+        p.as_ref().map(|p| p.name.as_str()).unwrap_or(""),
+    );
+    set_val(
+        "project-client",
+        p.as_ref().map(|p| p.client.as_str()).unwrap_or(""),
+    );
+    set_val(
+        "project-color",
+        p.as_ref().map(|p| p.color.as_str()).unwrap_or("#344b5c"),
+    );
+    set_checked(
+        "project-archived",
+        p.as_ref().is_some_and(|p| p.archived != 0),
+    );
+    class(&el("archive-label"), "hidden", p.is_none());
+    text("project-error", "");
+    dialog("project-dialog", true);
+}
+fn set_range(kind: &str) {
+    let now = Date::new_0();
+    let start = if kind == "week" {
+        Date::new_with_year_month_day_hr(
+            now.get_full_year(),
+            now.get_month() as i32,
+            now.get_date() as i32 - ((now.get_day() + 6) % 7) as i32,
+            12,
+        )
+    } else {
+        date(&format!(
+            "{:04}-{:02}-01T12:00:00",
+            now.get_full_year(),
+            now.get_month() + 1
+        ))
+    };
+    set_val("report-from", &local_key(&start));
+    set_val("report-to", &local_key(&now));
+    UI.with_borrow(|u| render_reports(&u.state));
+}
+fn export_csv() -> Result<(), JsValue> {
+    let csv = UI.with_borrow(|u| {
+        let mut rows = vec![vec![
+            "Description".into(),
+            "Project".into(),
+            "Start".into(),
+            "End".into(),
+            "Duration (hours)".into(),
+        ]];
+        for e in filtered(&u.state) {
+            rows.push(vec![
+                e.description.clone(),
+                project(&u.state, e.project_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default(),
+                local_input(&date(&e.start_utc)),
+                e.end_utc
+                    .as_deref()
+                    .map(|s| local_input(&date(s)))
+                    .unwrap_or_else(|| "Running".into()),
+                format!("{:.3}", seconds(e) as f64 / 3600.0),
+            ]);
+        }
+        format!(
+            "\u{feff}{}",
+            rows.iter()
+                .map(|r| r.iter().map(|v| csv_cell(v)).collect::<Vec<_>>().join(","))
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        )
+    });
+    let parts = Array::new();
+    parts.push(&JsValue::from_str(&csv));
+    let props = web_sys::BlobPropertyBag::new();
+    props.set_type("text/csv;charset=utf-8");
+    let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &props)?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob)?;
+    let a = doc().create_element("a")?.dyn_into::<HtmlAnchorElement>()?;
+    a.set_href(&url);
+    a.set_download(&format!(
+        "clockifyREA-{}-to-{}.csv",
+        val("report-from"),
+        val("report-to")
+    ));
+    a.click();
+    spawn_local(async move {
+        gloo_timers::future::TimeoutFuture::new(1000).await;
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
+    Ok(())
+}
+fn window_mode() {
+    let compact = win()
+        .inner_width()
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(400.0)
+        <= 600.0;
+    let label = if compact {
+        "Expand window"
+    } else {
+        "Compact window"
+    };
+    let b = el("window-mode");
+    let _ = b.set_attribute("title", label);
+    let _ = b.set_attribute("aria-label", label);
+    let _ = b.set_attribute("data-mode", if compact { "compact" } else { "expanded" });
+}
+fn listen(target: &web_sys::EventTarget, name: &str, f: impl FnMut(Event) + 'static) {
+    let c = Closure::<dyn FnMut(Event)>::new(f);
+    target
+        .add_event_listener_with_callback(name, c.as_ref().unchecked_ref())
+        .unwrap();
+    c.forget();
+}
+fn task(f: impl std::future::Future<Output = Result<(), String>> + 'static) {
+    spawn_local(async move {
+        if let Err(e) = f.await {
+            toast(&e);
+        }
+    });
+}
+async fn running_details() -> Result<(), String> {
+    let id = UI.with_borrow(|u| {
+        u.state
+            .entries
+            .iter()
+            .find(|e| e.end_utc.is_none())
+            .map(|e| e.id)
+    });
+    if let Some(id) = id {
+        save(
+            &format!("/api/entries/{id}"),
+            "PUT",
+            json!({"description":val("timer-description"),"project_id":pid("timer-project")}),
+        )
+        .await?;
+    }
+    Ok(())
+}
+fn click(event: Event) {
+    let Some(target) = event.target().and_then(|t| t.dyn_into::<Element>().ok()) else {
+        return;
+    };
+    let Some(button) = target.closest("button,a").ok().flatten() else {
+        return;
+    };
+    if let Some(page) = button.get_attribute("data-page") {
+        navigate(&page);
+        return;
+    }
+    if button.class_list().contains("close-dialog") {
+        if let Ok(Some(d)) = button.closest("dialog") {
+            d.unchecked_ref::<HtmlDialogElement>().close();
+        }
+        return;
+    }
+    let id = button.id();
+    match id.as_str() {
+        "timer-button" => {
+            task(async {
+                let running =
+                    UI.with_borrow(|u| u.state.entries.iter().any(|e| e.end_utc.is_none()));
+                let path = if running {
+                    "/api/timer/stop"
+                } else {
+                    "/api/timer/start"
+                };
+                save(path,"POST",json!({"description":val("timer-description"),"project_id":pid("timer-project")})).await
+            })
+        }
+        "manual-button" | "compact-manual" => open_entry(None),
+        "new-project-button" => open_project(None),
+        "this-week" => set_range("week"),
+        "this-month" => set_range("month"),
+        "export-button" => {
+            if export_csv().is_err() {
+                toast("Could not export CSV");
+            }
+        }
+        "delete-entry" => {
+            let id = UI.with_borrow(|u| u.entry);
+            if let Some(id) = id {
+                if win()
+                    .confirm_with_message("Delete this time entry?")
+                    .unwrap_or(false)
+                {
+                    task(async move {
+                        save(&format!("/api/entries/{id}"), "DELETE", json!({})).await?;
+                        dialog("entry-dialog", false);
+                        toast("Time entry deleted");
+                        Ok(())
+                    });
+                }
+            }
+        }
+        "window-mode" => task(async {
+            disabled("window-mode", true);
+            let result = api("/api/window/toggle", "POST", Some(json!({}))).await;
+            disabled("window-mode", false);
+            window_mode();
+            result.map(|_| ())
+        }),
+        "window-minimize" | "window-close" => {
+            let path = if id == "window-close" {
+                "/api/window/close"
+            } else {
+                "/api/window/minimize"
+            };
+            task(async move { api(path, "POST", Some(json!({}))).await.map(|_| ()) });
+        }
+        "browser-link" if UI.with_borrow(|u| u.desktop) => {
+            event.prevent_default(); // Wry opens target=_blank in the system browser.
+            let _ = win().open_with_url_and_target("/", "_blank");
+        }
+        _ => {
+            if let Some(action) = button.get_attribute("data-action") {
+                let id = button
+                    .get_attribute("data-id")
+                    .and_then(|s| s.parse::<i64>().ok());
+                if action == "edit-project" {
+                    open_project(UI.with_borrow(|u| {
+                        u.state.projects.iter().find(|p| Some(p.id) == id).cloned()
+                    }));
+                } else if let Some(e) =
+                    UI.with_borrow(|u| u.state.entries.iter().find(|e| Some(e.id) == id).cloned())
+                {
+                    if action == "edit-entry" {
+                        open_entry(Some(e));
+                    } else if action == "continue" {
+                        task(async move {
+                            save(
+                                "/api/timer/start",
+                                "POST",
+                                json!({"description":e.description,"project_id":e.project_id}),
+                            )
+                            .await
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+fn submit(event: Event) {
+    let id = event
+        .target()
+        .and_then(|t| t.dyn_into::<Element>().ok())
+        .map(|e| e.id())
+        .unwrap_or_default();
+    if id != "entry-form" && id != "project-form" {
+        return;
+    }
+    event.prevent_default();
+    spawn_local(async move {
+        let result=async{if id=="entry-form"{
+        let editing=UI.with_borrow(|u|u.entry);let start=date(&val("entry-start"));let end=if val("entry-end").is_empty(){None}else{Some(date(&val("entry-end")))};
+        if start.get_time().is_nan() || (editing.is_none()&&end.is_none()) || end.as_ref().is_some_and(|d|d.get_time().is_nan()||d.get_time()<=start.get_time()){return Err("Choose valid start and end times".to_owned());}
+        let p=json!({"description":val("entry-description"),"project_id":pid("entry-project"),"start":String::from(start.to_iso_string()),"end":end.map(|d|String::from(d.to_iso_string()))});
+        let path=editing.map(|i|format!("/api/entries/{i}")).unwrap_or_else(||"/api/entries".into());save(&path,if editing.is_some(){"PUT"}else{"POST"},p).await?;dialog("entry-dialog",false);toast("Time entry saved");
+    }else{
+        let editing=UI.with_borrow(|u|u.project);let p=json!({"name":val("project-name"),"client":val("project-client"),"color":val("project-color"),"archived":checked("project-archived")});
+        let path=editing.map(|i|format!("/api/projects/{i}")).unwrap_or_else(||"/api/projects".into());save(&path,if editing.is_some(){"PUT"}else{"POST"},p).await?;dialog("project-dialog",false);toast("Project saved");
+    }Ok::<_,String>(())}.await;
+        if let Err(e) = result {
+            text(
+                if id == "entry-form" {
+                    "entry-error"
+                } else {
+                    "project-error"
+                },
+                &e,
+            );
+        }
+    });
+}
+fn flush_resize() {
+    let should = UI.with_borrow_mut(|u| {
+        if let Some(g) = &mut u.resize {
+            if !g.pending && !g.start.is_null() && g.queued {
+                g.pending = true;
+                return true;
+            }
+        }
+        false
+    });
+    if !should {
+        return;
+    }
+    spawn_local(async {
+        loop {
+            let payload = UI.with_borrow_mut(|u| {
+                let g = u.resize.as_mut()?;
+                if !g.queued {
+                    return None;
+                }
+                g.queued = false;
+                Some(json!({"start":g.start,"dx":g.dx,"dy":g.dy,"edge":g.edge}))
+            });
+            let Some(p) = payload else {
+                break;
+            };
+            if api("/api/window/resize", "POST", Some(p)).await.is_err() {
+                toast("Could not resize the window");
+                break;
+            }
+        }
+        UI.with_borrow_mut(|u| {
+            if let Some(g) = &mut u.resize {
+                g.pending = false;
+                if g.finished {
+                    u.resize = None;
+                }
+            }
+        });
+    });
+}
+fn pointer(event: Event) {
+    let Ok(p) = event.clone().dyn_into::<PointerEvent>() else {
+        return;
+    };
+    let target = p.target().and_then(|t| t.dyn_into::<Element>().ok());
+    if event.type_() == "pointerdown" {
+        if p.button() != 0 || !UI.with_borrow(|u| u.desktop) {
+            return;
+        }
+        let Some(target) = target else {
+            return;
+        };
+        if target.class_list().contains("window-drag") {
+            event.prevent_default();
+            task(async {
+                api("/api/window/drag", "POST", Some(json!({})))
+                    .await
+                    .map(|_| ())
+            });
+            return;
+        }
+        if !target.class_list().contains("window-edge") {
+            return;
+        }
+        event.prevent_default();
+        let _ = target.set_pointer_capture(p.pointer_id());
+        let g = Gesture {
+            id: p.pointer_id(),
+            x: p.screen_x(),
+            y: p.screen_y(),
+            scale: win().device_pixel_ratio(),
+            edge: target.get_attribute("data-edge").unwrap_or_default(),
+            start: Value::Null,
+            dx: 0,
+            dy: 0,
+            pending: false,
+            queued: false,
+            finished: false,
+        };
+        let id = g.id;
+        UI.with_borrow_mut(|u| u.resize = Some(g));
+        task(async move {
+            let data = api("/api/window", "GET", None).await?;
+            UI.with_borrow_mut(|u| {
+                if let Some(g) = &mut u.resize {
+                    if g.id == id {
+                        g.start = data["bounds"].clone();
+                    }
+                }
+            });
+            flush_resize();
+            Ok(())
+        });
+    } else {
+        let kind = event.type_();
+        let mut active = false;
+        UI.with_borrow_mut(|u| {
+            if let Some(g) = &mut u.resize {
+                if g.id == p.pointer_id() {
+                    g.dx = ((p.screen_x() - g.x) as f64 * g.scale).round() as i32;
+                    g.dy = ((p.screen_y() - g.y) as f64 * g.scale).round() as i32;
+                    g.queued = true;
+                    g.finished = kind == "pointerup" || kind == "pointercancel";
+                    active = true;
+                }
+            }
+        });
+        if active {
+            flush_resize();
+            if kind == "pointerup" {
+                if let Some(t) = target {
+                    let _ = t.release_pointer_capture(p.pointer_id());
+                }
+            }
+        }
+    }
+}
+
+#[wasm_bindgen(start)]
+pub fn start() {
+    UI.with_borrow_mut(|u| u.page = "tracker".into());
+    listen(doc().as_ref(), "click", click);
+    listen(doc().as_ref(), "submit", submit);
+    listen(doc().as_ref(), "input", |e| {
+        let id = e
+            .target()
+            .and_then(|t| t.dyn_into::<Element>().ok())
+            .map(|e| e.id())
+            .unwrap_or_default();
+        match id.as_str() {
+            "project-search" => UI.with_borrow(|u| render_projects(&u.state)),
+            "timer-description" => {
+                let token = UI.with_borrow_mut(|u| {
+                    u.edit += 1;
+                    u.edit
+                });
+                task(async move {
+                    gloo_timers::future::TimeoutFuture::new(700).await;
+                    if UI.with_borrow(|u| u.edit) == token {
+                        running_details().await?;
+                    }
+                    Ok(())
+                });
+            }
+            _ => {}
+        }
+    });
+    listen(doc().as_ref(), "change", |e| {
+        let id = e
+            .target()
+            .and_then(|t| t.dyn_into::<Element>().ok())
+            .map(|e| e.id())
+            .unwrap_or_default();
+        match id.as_str() {
+            "timer-project" => task(running_details()),
+            "show-archived" => UI.with_borrow(|u| render_projects(&u.state)),
+            "report-from" | "report-to" => UI.with_borrow(|u| render_reports(&u.state)),
+            _ => {}
+        }
+    });
+    for name in ["pointerdown", "pointermove", "pointerup", "pointercancel"] {
+        listen(doc().as_ref(), name, pointer);
+    }
+    listen(win().as_ref(), "resize", |_| window_mode());
+    disabled("window-mode", true);
+    let _ = el("window-mode").set_attribute("title", "Resize using the desktop app");
+    task(async {
+        let data = api("/api/window", "GET", None).await?;
+        if data["desktop"] == true {
+            UI.with_borrow_mut(|u| u.desktop = true);
+            class(doc().body().unwrap().as_ref(), "desktop", true);
+            disabled("window-mode", false);
+            window_mode();
+        }
+        Ok(())
+    });
+    set_range("week");
+    task(refresh());
+    gloo_timers::callback::Interval::new(1000, update_timer).forget();
+    gloo_timers::callback::Interval::new(60000, || {
+        UI.with_borrow(|u| {
+            if u.page == "reports" {
+                render_reports(&u.state);
+            }
+        });
+    })
+    .forget();
+}

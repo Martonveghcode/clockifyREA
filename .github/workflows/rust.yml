@@ -1,0 +1,28 @@
+name: Rust
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and test the complete Rust application
+        shell: powershell
+        run: .\build_windows.ps1 -Check
+      - name: Test the packaged executable
+        shell: powershell
+        run: .\smoke_windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clockifyREA-windows
+          path: |
+            dist/clockifyREA.exe
+            assets/clockifyREA.ico
+            setup.ps1
+            version.json
