@@ -1,3 +1,4 @@
+mod auto_tracking;
 pub mod database;
 pub mod desktop;
 pub mod server;

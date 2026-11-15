@@ -16,9 +16,15 @@ Every manual or startup launch opens a 400 by 620 pixel window near the lower-le
 
 The separate Windows title bar is removed. Drag the empty space in the app header to move the window; use the small minus and close buttons in that same header. Drag an edge to resize down to 320 by 380. Use the diagonal-arrow button in the top-right to smoothly switch between compact and expanded sizes. The interface switches layouts at a 600 pixel content width. Launching the shortcut again brings the existing window back to its compact launch position instead of starting another instance.
 
-The accent color is `#344b5c`. The timer box has an opaque white background and no glass effect or shadow. There is no auto-tracker, activity capture, workspace card, Clockify logo, header clock, breadcrumb, or storage-status footer.
+The accent color is `#344b5c`. The timer box has an opaque white background and no glass effect or shadow. There is no activity capture, workspace card, Clockify logo, header clock, breadcrumb, or storage-status footer.
 
 There is no update banner, billable option or recent-entry counter in the interface. Billing flags in existing stored records are preserved.
+
+## Auto tracking
+
+In expanded view, open **Auto tracking** below **Projects** and add a group. Choose a project and enter the executable names, one per line. The group name appears as the time entry description.
+
+On Windows, clockifyREA checks every 10 seconds while it is open, including when minimized. Any listed app running in the same Windows session keeps its group active, including background processes. When several groups match, the current timer continues. If no group is already tracking, the first matching group in the list starts. Manual timers take priority. Stopping an automatic timer pauses its group until all of its listed apps close.
 
 ## Data
 

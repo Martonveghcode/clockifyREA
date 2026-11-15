@@ -1,3 +1,4 @@
+use crate::auto_tracking;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use clockify_model::{Entry, Project, State};
@@ -35,7 +36,15 @@ pub fn open(path: &Path) -> Result<Connection> {
             start_utc TEXT NOT NULL, end_utc TEXT, pending_stop_utc TEXT, billable INTEGER NOT NULL DEFAULT 0,
             created_utc TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_entries_start ON entries(start_utc DESC);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_one_running ON entries((1)) WHERE end_utc IS NULL;",
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_one_running ON entries((1)) WHERE end_utc IS NULL;
+        CREATE TABLE IF NOT EXISTS auto_tracking_groups (
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            executables TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS auto_tracking_session (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+            group_id INTEGER NOT NULL, last_seen_utc TEXT NOT NULL);",
     )?;
     {
         let tx =
@@ -74,6 +83,9 @@ pub fn state(con: &Connection) -> Result<State> {
         projects,
         entries,
         now: now(),
+        auto_tracking_groups: auto_tracking::groups(con)?,
+        active_auto_entry: auto_tracking::active_entry(con)?,
+        auto_tracking_supported: cfg!(windows),
     })
 }
 
@@ -119,6 +131,9 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
             let desc = description(p)?;
             let pid = project_id(&tx, &p["project_id"])?;
             let time = now();
+            if let Some(id) = auto_tracking::active_entry(&tx)? {
+                auto_tracking::pause(&tx, id, &time)?;
+            }
             let running: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM entries WHERE end_utc IS NULL)",
                 [],
@@ -149,6 +164,9 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
             ).optional()?.context("This timer is no longer active")?;
             if p.get("id").is_some_and(|id| id.as_i64() != Some(active.id)) {
                 bail!("This timer is no longer active");
+            }
+            if auto_tracking::active_entry(&tx)? == Some(active.id) {
+                bail!("Use Stop auto tracking for this timer");
             }
             let desc = if p.get("description").is_some() {
                 description(p)?
@@ -183,6 +201,28 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
             tx.execute("INSERT INTO entries(description,project_id,start_utc,end_utc,billable,created_utc) VALUES(?,?,?,?,?,?)", params![description(p)?,project_id(&tx,&p["project_id"])?,start,end,flag(&p["billable"]),now()])?;
             json!({"id":tx.last_insert_rowid()})
         }
+        ("POST", "/api/auto-tracking/stop") => {
+            let id = p["id"].as_i64().context("Invalid timer")?;
+            auto_tracking::pause(&tx, id, &now())?;
+            json!({"ok":true})
+        }
+        ("POST", "/api/auto-tracking/groups") => {
+            let pid = project_id(&tx, &p["project_id"])?.context("Choose a project")?;
+            json!({"id": auto_tracking::save_group(&tx, None, pid, p)?})
+        }
+        ("PUT" | "DELETE", _) if path.starts_with("/api/auto-tracking/groups/") => {
+            let id = path
+                .trim_start_matches("/api/auto-tracking/groups/")
+                .parse::<i64>()
+                .context("Invalid auto-tracking group")?;
+            if method == "DELETE" {
+                auto_tracking::delete_group(&tx, id, &now())?;
+            } else {
+                let pid = project_id(&tx, &p["project_id"])?.context("Choose a project")?;
+                auto_tracking::save_group(&tx, Some(id), pid, p)?;
+            }
+            json!({"ok":true})
+        }
         ("POST", "/api/projects") => {
             let name = text(&p["name"], 120, true)?;
             if name.is_empty() {
@@ -205,6 +245,9 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
                 .trim_start_matches("/api/entries/")
                 .parse()
                 .context("Invalid entry")?;
+            if auto_tracking::active_entry(&tx)? == Some(id) {
+                bail!("Stop auto tracking before editing this entry");
+            }
             let old=tx.query_row("SELECT description,project_id,start_utc,end_utc,billable,pending_stop_utc FROM entries WHERE id=?",[id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?))).optional()?.context("Entry not found")?;
             if method == "DELETE" {
                 tx.execute("DELETE FROM entries WHERE id=?", [id])?;

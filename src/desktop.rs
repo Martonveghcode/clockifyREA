@@ -98,12 +98,16 @@ pub fn resized_bounds(b: Bounds, dx: i32, dy: i32, edge: &str) -> Result<Bounds>
 }
 pub fn instance_lock(dir: &Path) -> Result<Option<File>> {
     std::fs::create_dir_all(dir)?;
+    file_lock(&dir.join("desktop-rust.lock"))
+}
+
+pub(crate) fn file_lock(path: &Path) -> Result<Option<File>> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("desktop-rust.lock"))?;
+        .open(path)?;
     match fs2::FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(Some(file)),
         Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
@@ -134,15 +138,35 @@ pub fn call(bridge: &Bridge, action: &str, payload: Value) -> Result<Value> {
 mod windows {
     use super::*;
     use tao::{
-        dpi::{PhysicalPosition, PhysicalSize},
+        dpi::{LogicalSize, PhysicalPosition, PhysicalSize},
         event::{Event, WindowEvent},
-        event_loop::{ControlFlow, EventLoopBuilder},
+        event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget},
+        platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
         window::{Window, WindowBuilder},
     };
     use windows_sys::Win32::{
         Foundation::{LPARAM, RECT},
-        Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
+        Graphics::Gdi::{
+            EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+            MONITOR_DEFAULTTONEAREST,
+        },
     };
+
+    fn monitor(handle: HMONITOR) -> Option<Monitor> {
+        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(handle, &mut info) } == 0 {
+            return None;
+        }
+        let r = info.rcWork;
+        Some(Monitor {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            primary: info.dwFlags & 1 != 0,
+        })
+    }
 
     pub fn monitors() -> Vec<Monitor> {
         unsafe extern "system" fn collect(
@@ -151,18 +175,9 @@ mod windows {
             _: *mut RECT,
             data: LPARAM,
         ) -> windows_sys::core::BOOL {
-            let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
-            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if unsafe { GetMonitorInfoW(handle, &mut info) } != 0 {
+            if let Some(screen) = monitor(handle) {
                 let out = unsafe { &mut *(data as *mut Vec<Monitor>) };
-                let r = info.rcWork;
-                out.push(Monitor {
-                    left: r.left,
-                    top: r.top,
-                    right: r.right,
-                    bottom: r.bottom,
-                    primary: info.dwFlags & 1 != 0,
-                });
+                out.push(screen);
             }
             1
         }
@@ -192,6 +207,68 @@ mod windows {
         w.set_inner_size(PhysicalSize::new(b.width as u32, b.height as u32));
     }
 
+    struct ManualEntryWindow {
+        _webview: wry::WebView,
+        window: Window,
+    }
+
+    impl ManualEntryWindow {
+        fn open(
+            target: &EventLoopWindowTarget<Command>,
+            owner: &Window,
+            url: &str,
+        ) -> Result<Self> {
+            let parent = bounds(owner);
+            let window = WindowBuilder::new()
+                .with_title("Add time manually")
+                .with_owner_window(owner.hwnd())
+                .with_inner_size(LogicalSize::new(460, 340))
+                .with_position(PhysicalPosition::new(parent.x, parent.y))
+                .with_resizable(false)
+                .with_minimizable(false)
+                .with_maximizable(false)
+                .with_visible(false)
+                .build(target)?;
+            let screen = unsafe { MonitorFromWindow(owner.hwnd() as _, MONITOR_DEFAULTTONEAREST) };
+            if let Some(screen) = monitor(screen) {
+                let size = window.outer_size();
+                let gap = (12.0 * owner.scale_factor()).round() as i32;
+                let right = parent.x + parent.width + gap;
+                let left = parent.x - size.width as i32 - gap;
+                let max_x = (screen.right - size.width as i32).max(screen.left);
+                let max_y = (screen.bottom - size.height as i32).max(screen.top);
+                let x = if right <= max_x || left < screen.left {
+                    right.clamp(screen.left, max_x)
+                } else {
+                    left
+                };
+                window.set_outer_position(PhysicalPosition::new(
+                    x,
+                    parent.y.clamp(screen.top, max_y),
+                ));
+            }
+            let page = format!("{url}/?manual-entry");
+            let webview = wry::WebViewBuilder::new()
+                .with_url(&page)
+                .with_background_color((255, 255, 255, 255))
+                .with_navigation_handler(move |next| next == page)
+                .build(&window)?;
+            window.set_visible(true);
+            window.set_focus();
+            Ok(Self {
+                _webview: webview,
+                window,
+            })
+        }
+    }
+
+    fn close_manual_entry(editor: &mut Option<ManualEntryWindow>, main_view: &wry::WebView) {
+        if editor.take().is_some() {
+            let _ =
+                main_view.evaluate_script("window.dispatchEvent(new Event('manual-entry-closed'))");
+        }
+    }
+
     pub fn run(url: String, db: std::path::PathBuf, source: std::path::PathBuf) -> Result<()> {
         let event_loop = EventLoopBuilder::<Command>::with_user_event().build();
         let proxy = event_loop.create_proxy();
@@ -211,9 +288,14 @@ mod windows {
         let bridge: Bridge = std::sync::Arc::new(move |c| proxy.send_event(c).is_ok());
         let port = url.rsplit(':').next().unwrap_or("8765").parse()?;
         // Listen before WebView2 starts navigating to the embedded interface.
-        let _server = crate::server::start(port, &db, Some(bridge), source.clone())?;
+        let mut server = Some(crate::server::start(
+            port,
+            &db,
+            Some(bridge),
+            source.clone(),
+        )?);
         let origin = url.clone();
-        let _webview = wry::WebViewBuilder::new()
+        let webview = wry::WebViewBuilder::new()
             .with_url(&url)
             .with_background_color((245, 246, 247, 255))
             .with_navigation_handler(move |next| {
@@ -224,16 +306,24 @@ mod windows {
                 wry::NewWindowResponse::Deny
             })
             .build(&window)?;
+        let mut manual_entry: Option<ManualEntryWindow> = None;
         let mut animation: Option<(Bounds, Bounds, std::time::Instant)> = None;
         let mut close_at: Option<std::time::Instant> = None;
-        event_loop.run(move |event, _, flow| {
+        event_loop.run(move |event, target, flow| {
             *flow = if animation.is_some() || close_at.is_some() {
                 ControlFlow::WaitUntil(std::time::Instant::now() + Duration::from_millis(12))
             } else {
                 ControlFlow::Wait
             };
             match event {
-                Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => *flow = ControlFlow::Exit,
+                Event::LoopDestroyed => drop(server.take()),
+                Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
+                    if window_id == window.id() {
+                        *flow = ControlFlow::Exit;
+                    } else if manual_entry.as_ref().is_some_and(|editor| editor.window.id() == window_id) {
+                        close_manual_entry(&mut manual_entry, &webview);
+                    }
+                }
                 Event::UserEvent(c) => {
                     // Native dragging can run a nested OS event loop; release the HTTP worker first.
                     if c.action == "/api/window/drag" {
@@ -267,6 +357,14 @@ mod windows {
                                 set_bounds(&window, resized_bounds(start, delta("dx"), delta("dy"), c.payload["edge"].as_str().unwrap_or(""))?);
                             }
                             "/api/window/minimize" => window.set_minimized(true),
+                            "/api/window/manual-entry/open" => {
+                                if let Some(editor) = &manual_entry {
+                                    editor.window.set_focus();
+                                } else {
+                                    manual_entry = Some(ManualEntryWindow::open(target, &window, &url)?);
+                                }
+                            }
+                            "/api/window/manual-entry/close" => close_manual_entry(&mut manual_entry, &webview),
                             // Let the HTTP response reach the caller before stopping the process.
                             "/api/window/close" => close_at = Some(std::time::Instant::now() + Duration::from_millis(100)),
                             "/api/update/open" => { webbrowser::open(source.to_string_lossy().as_ref())?; }

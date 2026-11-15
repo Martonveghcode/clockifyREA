@@ -227,7 +227,7 @@ fn http_contract_and_origin_guards() {
     );
     assert_eq!(
         call(s.port, "GET", "/api/health", json!({}), "").1["version"],
-        "3.0.1"
+        env!("CARGO_PKG_VERSION")
     );
     assert_eq!(
         call(

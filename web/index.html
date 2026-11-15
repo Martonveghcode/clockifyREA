@@ -12,6 +12,7 @@
       <button class="nav-item selected" data-page="tracker"><span>◷</span> Time Tracker</button>
       <button class="nav-item" data-page="reports"><span>▥</span> Reports</button>
       <button class="nav-item" data-page="projects"><span>▦</span> Projects</button>
+      <button class="nav-item" data-page="auto-tracking"><span>⏱</span> Auto tracking</button>
     </nav>
   </aside>
   <main class="main">
@@ -31,11 +32,12 @@
       </div>
     </header>
     <section class="content page" id="tracker-page">
-      <div class="page-heading"><div><h1>Time Tracker</h1><p>Track your work, one activity at a time.</p></div><button class="secondary" id="manual-button">＋ Add time manually</button></div>
+      <div class="page-heading"><h1>Time Tracker</h1><button class="secondary" id="manual-button">＋ Add time manually</button></div>
       <div class="timer-card">
         <input id="timer-description" type="text" maxlength="500" placeholder="What are you working on?" aria-label="Activity description">
         <div class="timer-controls"><select id="timer-project" class="project-select" aria-label="Project"><option value="">＋ Project</option></select><div id="timer-display">00:00:00</div><button id="timer-button" class="primary">START</button></div>
       </div>
+      <p id="auto-timer-indicator" class="auto-timer-indicator hidden" role="status">Auto tracking</p>
       <div class="week-summary"><span>This week total</span><strong id="week-total">00:00:00</strong></div>
       <div class="section-title"><h2>Recent entries</h2></div>
       <div id="entries" class="entries"></div>
@@ -51,6 +53,13 @@
       <div class="page-heading"><div><h1>Projects</h1><p>Organize the work you track.</p></div><button class="primary" id="new-project-button">＋ New project</button></div>
       <div class="project-toolbar"><input id="project-search" type="search" placeholder="Search projects"><label><input type="checkbox" id="show-archived"> Show archived</label><span id="project-count"></span></div>
       <div class="panel project-table"><div class="table-head"><span>PROJECT</span><span>CLIENT</span><span>STATUS</span><span></span></div><div id="projects-list"></div></div>
+    </section>
+    <section class="content page hidden" id="auto-tracking-page">
+      <div class="page-heading">
+        <div><h1>Auto tracking</h1><p id="auto-tracking-help">Checks for running apps every 10 seconds while clockifyREA is open.</p></div>
+        <button class="primary" id="new-auto-group" disabled>＋ Add group</button>
+      </div>
+      <div class="panel auto-groups" id="auto-groups"></div>
     </section>
   </main>
   <div class="window-edge edge-n" data-edge="n" aria-hidden="true"></div><div class="window-edge edge-s" data-edge="s" aria-hidden="true"></div><div class="window-edge edge-e" data-edge="e" aria-hidden="true"></div><div class="window-edge edge-w" data-edge="w" aria-hidden="true"></div><div class="window-edge edge-ne" data-edge="ne" aria-hidden="true"></div><div class="window-edge edge-nw" data-edge="nw" aria-hidden="true"></div><div class="window-edge edge-se" data-edge="se" aria-hidden="true"></div><div class="window-edge edge-sw" data-edge="sw" aria-hidden="true"></div>
@@ -70,7 +79,7 @@
       <div class="dialog-actions">
         <button type="button" class="danger hidden" id="delete-entry">Delete</button>
         <button type="button" class="secondary close-dialog">Cancel</button>
-        <button type="submit" class="primary">Save</button>
+        <button type="submit" class="primary" id="entry-save">Save</button>
       </div>
     </form>
   </dialog>
@@ -94,6 +103,23 @@
     </form>
   </dialog>
   <dialog id="project-dialog"><form method="dialog" id="project-form"><div class="dialog-head"><h2 id="project-dialog-title">New project</h2><button type="button" class="icon-button close-dialog">×</button></div><label>Name<input id="project-name" type="text" maxlength="120" required></label><label>Client (optional)<input id="project-client" type="text" maxlength="120"></label><label>Color<input id="project-color" type="color" value="#344b5c"></label><label class="check-label hidden" id="archive-label"><input id="project-archived" type="checkbox"> Archived</label><p class="form-error" id="project-error"></p><div class="dialog-actions"><button type="button" class="secondary close-dialog">Cancel</button><button type="submit" class="primary">Save project</button></div></form></dialog>
+  <dialog id="auto-group-dialog" aria-labelledby="auto-group-title">
+    <form method="dialog" id="auto-group-form">
+      <div class="dialog-head">
+        <h2 id="auto-group-title">Add group</h2>
+        <button type="button" class="icon-button close-dialog" aria-label="Close">×</button>
+      </div>
+      <label>Group name<input id="auto-group-name" type="text" maxlength="120" placeholder="Programming" required></label>
+      <label>Project<select id="auto-group-project" class="project-select" required></select></label>
+      <label>Executable names (one per line)<textarea id="auto-group-executables" rows="4" maxlength="8000" placeholder="Codex.exe&#10;Code.exe" required></textarea></label>
+      <p class="form-error" id="auto-group-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="danger hidden" id="delete-auto-group">Delete group</button>
+        <button type="button" class="secondary close-dialog">Cancel</button>
+        <button type="submit" class="primary" id="save-auto-group">Save group</button>
+      </div>
+    </form>
+  </dialog>
   <div id="toast" role="status" aria-live="polite"></div>
   <script type="module">import init from '/pkg/clockify_client.js'; init().catch(error => { document.getElementById('toast').textContent = 'Could not load the interface. Please restart the app.'; document.getElementById('toast').classList.add('show'); console.error(error); });</script>
 </body>

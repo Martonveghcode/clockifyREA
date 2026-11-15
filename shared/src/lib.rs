@@ -30,6 +30,20 @@ pub struct State {
     pub projects: Vec<Project>,
     pub entries: Vec<Entry>,
     pub now: String,
+    #[serde(default)]
+    pub auto_tracking_groups: Vec<AutoTrackingGroup>,
+    #[serde(default)]
+    pub active_auto_entry: Option<i64>,
+    #[serde(default)]
+    pub auto_tracking_supported: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AutoTrackingGroup {
+    pub id: i64,
+    pub name: String,
+    pub project_id: i64,
+    pub executables: Vec<String>,
 }
 
 pub fn hms(seconds: i64) -> String {
