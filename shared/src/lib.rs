@@ -17,6 +17,8 @@ pub struct Entry {
     pub project_id: Option<i64>,
     pub start_utc: String,
     pub end_utc: Option<String>,
+    #[serde(default)]
+    pub pending_stop_utc: Option<String>,
     pub billable: i64,
     pub created_utc: String,
     pub project_name: Option<String>,

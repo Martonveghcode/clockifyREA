@@ -17,3 +17,64 @@ dialog{border:1px solid #d9e1e7;border-radius:4px;padding:0;width:min(94vw,500px
 /* Native caption is replaced by the app's single, compact header. */
 .desktop .topbar{height:36px;padding-right:6px}.window-drag{flex:1;align-self:stretch;min-width:12px;cursor:grab}.window-drag:active{cursor:grabbing}.native-window-button{display:none}.desktop .native-window-button{display:grid}.desktop #window-close:hover{background:#b74343}.window-edge{display:none}.desktop .window-edge{display:block;position:fixed;z-index:20;touch-action:none}.edge-n,.edge-s{left:7px;right:7px;height:5px;cursor:ns-resize}.edge-n{top:0}.edge-s{bottom:0}.edge-e,.edge-w{top:7px;bottom:7px;width:5px;cursor:ew-resize}.edge-e{right:0}.edge-w{left:0}.edge-ne,.edge-nw,.edge-se,.edge-sw{width:7px;height:7px}.edge-ne{top:0;right:0;cursor:nesw-resize}.edge-nw{top:0;left:0;cursor:nwse-resize}.edge-se{bottom:0;right:0;cursor:nwse-resize}.edge-sw{bottom:0;left:0;cursor:nesw-resize}
 @media(max-width:600px){.desktop .topbar{height:32px;padding:0 6px}.desktop .compact-nav .nav-item{min-height:26px;padding:5px 6px}.desktop .toolbar-button{width:24px;height:26px}.desktop .window-drag{min-width:8px}}
+
+.dialog-drag-handle {
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+}
+
+#entry-dialog.moved {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+}
+
+.project-select {
+  --project-row-height: 28px;
+  appearance: base-select;
+}
+
+.project-select::picker(select) {
+  appearance: base-select;
+  box-sizing: border-box;
+  min-width: min(160px, 90vw);
+  max-width: calc(100vw - 16px);
+  max-height: min(calc(8 * var(--project-row-height) + 2px), 60dvh);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: #fff;
+  color: #28343e;
+  box-shadow: 0 4px 16px #1c2f4126;
+}
+
+.project-select option {
+  box-sizing: border-box;
+  min-height: var(--project-row-height);
+  height: var(--project-row-height);
+  padding: 0 8px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.project-select option:checked {
+  background: #edf1f4;
+}
+
+@media (max-width: 600px) {
+  #timer-button.pending::before {
+    content: "✓";
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    clip-path: none;
+    background: transparent;
+    color: white;
+    font-size: 17px;
+    transform: translate(-50%, -50%);
+  }
+}

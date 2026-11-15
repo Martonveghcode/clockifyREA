@@ -28,9 +28,15 @@ try {
     $state = Invoke-RestMethod 'http://127.0.0.1:8768/api/state'
     if ($state.entries.Count -ne 1 -or $null -ne $state.entries[0].end_utc) { throw 'Packaged timer did not start.' }
     Invoke-RestMethod "http://127.0.0.1:8768/api/entries/$($timer.id)" -Method Put -Headers $headers -ContentType 'application/json' -Body '{"description":"Updated packaged timer"}' | Out-Null
-    Invoke-RestMethod 'http://127.0.0.1:8768/api/timer/stop' -Method Post -Headers $headers -ContentType 'application/json' -Body '{}' | Out-Null
+    $projectId = $state.projects[0].id
+    $prepare = @{id=$timer.id} | ConvertTo-Json -Compress
+    Invoke-RestMethod 'http://127.0.0.1:8768/api/timer/prepare-stop' -Method Post -Headers $headers -ContentType 'application/json' -Body $prepare | Out-Null
+    $pending = (Invoke-RestMethod 'http://127.0.0.1:8768/api/state').entries[0]
+    if (-not $pending.pending_stop_utc -or $pending.end_utc) { throw 'Packaged timer did not wait for a project.' }
+    $finish = @{id=$timer.id; project_id=$projectId} | ConvertTo-Json -Compress
+    Invoke-RestMethod 'http://127.0.0.1:8768/api/timer/stop' -Method Post -Headers $headers -ContentType 'application/json' -Body $finish | Out-Null
     $state = Invoke-RestMethod 'http://127.0.0.1:8768/api/state'
-    if ($state.entries[0].description -ne 'Updated packaged timer' -or $null -eq $state.entries[0].end_utc) { throw 'Packaged timer did not update and stop.' }
+    if ($state.entries[0].description -ne 'Updated packaged timer' -or $state.entries[0].end_utc -ne $pending.pending_stop_utc -or $state.entries[0].project_id -ne $projectId) { throw 'Packaged timer did not save the selected project and original stop time.' }
     $wasm = Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:8768/pkg/clockify_client_bg.wasm'
     if ($wasm.Headers['Content-Type'] -notmatch 'application/wasm' -or $wasm.RawContentLength -lt 1000) { throw 'Embedded WebAssembly interface is missing.' }
     Write-Host 'Packaged timer lifecycle and embedded WebAssembly smoke tests passed.'

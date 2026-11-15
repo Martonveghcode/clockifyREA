@@ -48,7 +48,7 @@ fn timer_lifecycle_is_atomic_and_validated() {
         &mut con,
         "POST",
         "/api/timer/start",
-        &json!({"description":" Study ","project_id":pid}),
+        &json!({"description":" Study "}),
     )
     .unwrap()["id"]
         .as_i64()
@@ -76,31 +76,46 @@ fn timer_lifecycle_is_atomic_and_validated() {
         &json!({"description":"Study maths"}),
     )
     .unwrap();
+    assert!(database::mutate(&mut con, "POST", "/api/timer/stop", &json!({"id":first}),).is_err());
     database::mutate(
         &mut con,
         "POST",
-        "/api/timer/start",
-        &json!({"description":"Next"}),
+        "/api/timer/prepare-stop",
+        &json!({"id":first}),
     )
     .unwrap();
-    let state = database::state(&con).unwrap();
-    assert_eq!(
-        state.entries.iter().filter(|e| e.end_utc.is_none()).count(),
-        1
-    );
-    assert!(state
-        .entries
-        .iter()
-        .find(|e| e.id == first)
-        .unwrap()
-        .end_utc
-        .is_some());
-    database::mutate(&mut con, "POST", "/api/timer/stop", &json!({})).unwrap();
-    assert!(database::state(&con)
-        .unwrap()
-        .entries
-        .iter()
-        .all(|e| e.end_utc.is_some()));
+    let pending = database::state(&con).unwrap().entries.remove(0);
+    assert!(pending.end_utc.is_none());
+    let stopped_at = pending.pending_stop_utc.unwrap();
+    drop(con);
+    let mut con = db(&dir.path().join("db.sqlite3"));
+    database::mutate(
+        &mut con,
+        "POST",
+        "/api/timer/prepare-stop",
+        &json!({"id":first}),
+    )
+    .unwrap();
+    assert!(database::mutate(&mut con, "POST", "/api/timer/start", &json!({})).is_err());
+    for payload in [
+        json!({"id":first, "project_id":null}),
+        json!({"id":first, "project_id":99999}),
+        json!({"id":first + 1, "project_id":pid}),
+    ] {
+        assert!(database::mutate(&mut con, "POST", "/api/timer/stop", &payload).is_err());
+    }
+    database::mutate(
+        &mut con,
+        "POST",
+        "/api/timer/stop",
+        &json!({"id":first, "project_id":pid, "description":""}),
+    )
+    .unwrap();
+    let saved = database::state(&con).unwrap().entries.remove(0);
+    assert_eq!(saved.end_utc.as_deref(), Some(stopped_at.as_str()));
+    assert!(saved.pending_stop_utc.is_none());
+    assert_eq!(saved.project_id, Some(pid));
+    assert!(saved.description.is_empty());
 }
 
 #[test]
@@ -117,6 +132,7 @@ fn legacy_data_and_hidden_billing_survive_edits() {
     assert_eq!(state.projects[0].id, 42);
     assert_eq!(state.entries[0].id, 77);
     assert!(state.entries[0].end_utc.is_none());
+    assert!(state.entries[0].pending_stop_utc.is_none());
     database::mutate(
         &mut con,
         "PUT",
@@ -211,7 +227,7 @@ fn http_contract_and_origin_guards() {
     );
     assert_eq!(
         call(s.port, "GET", "/api/health", json!({}), "").1["version"],
-        "3.0.0"
+        "3.0.1"
     );
     assert_eq!(
         call(
@@ -259,9 +275,12 @@ fn http_contract_and_origin_guards() {
             .0
         }));
     }
-    for j in joins {
-        assert_eq!(j.join().unwrap(), 200);
-    }
+    let mut statuses: Vec<_> = joins
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 400, 400, 400, 400, 400, 400, 400]);
     let state = call(s.port, "GET", "/api/state", json!({}), "").1;
     assert_eq!(
         state["entries"]

@@ -34,7 +34,7 @@
       <div class="page-heading"><div><h1>Time Tracker</h1><p>Track your work, one activity at a time.</p></div><button class="secondary" id="manual-button">＋ Add time manually</button></div>
       <div class="timer-card">
         <input id="timer-description" type="text" maxlength="500" placeholder="What are you working on?" aria-label="Activity description">
-        <div class="timer-controls"><select id="timer-project" aria-label="Project"><option value="">＋ Project</option></select><div id="timer-display">00:00:00</div><button id="timer-button" class="primary">START</button></div>
+        <div class="timer-controls"><select id="timer-project" class="project-select" aria-label="Project"><option value="">＋ Project</option></select><div id="timer-display">00:00:00</div><button id="timer-button" class="primary">START</button></div>
       </div>
       <div class="week-summary"><span>This week total</span><strong id="week-total">00:00:00</strong></div>
       <div class="section-title"><h2>Recent entries</h2></div>
@@ -54,7 +54,45 @@
     </section>
   </main>
   <div class="window-edge edge-n" data-edge="n" aria-hidden="true"></div><div class="window-edge edge-s" data-edge="s" aria-hidden="true"></div><div class="window-edge edge-e" data-edge="e" aria-hidden="true"></div><div class="window-edge edge-w" data-edge="w" aria-hidden="true"></div><div class="window-edge edge-ne" data-edge="ne" aria-hidden="true"></div><div class="window-edge edge-nw" data-edge="nw" aria-hidden="true"></div><div class="window-edge edge-se" data-edge="se" aria-hidden="true"></div><div class="window-edge edge-sw" data-edge="sw" aria-hidden="true"></div>
-  <dialog id="entry-dialog"><form method="dialog" id="entry-form"><div class="dialog-head"><h2 id="entry-dialog-title">Add time</h2><button type="button" class="icon-button close-dialog">×</button></div><label>Description<input id="entry-description" type="text" maxlength="500" placeholder="What did you work on?"></label><label>Project<select id="entry-project"><option value="">No project</option></select></label><div class="two-cols"><label>Start<input id="entry-start" type="datetime-local" required></label><label>End<input id="entry-end" type="datetime-local" required></label></div><p class="form-error" id="entry-error"></p><div class="dialog-actions"><button type="button" class="danger hidden" id="delete-entry">Delete</button><button type="button" class="secondary close-dialog">Cancel</button><button type="submit" class="primary">Save</button></div></form></dialog>
+  <dialog id="entry-dialog" aria-labelledby="entry-dialog-title">
+    <form method="dialog" id="entry-form">
+      <div class="dialog-head dialog-drag-handle" id="entry-drag-handle">
+        <h2 id="entry-dialog-title">Add time</h2>
+        <button type="button" class="icon-button close-dialog" aria-label="Close">×</button>
+      </div>
+      <label>Description<input id="entry-description" type="text" maxlength="500" placeholder="What did you work on?"></label>
+      <label>Project<select id="entry-project" class="project-select"><option value="">No project</option></select></label>
+      <div class="two-cols">
+        <label>Start<input id="entry-start" type="datetime-local" required></label>
+        <label>End<input id="entry-end" type="datetime-local" required></label>
+      </div>
+      <p class="form-error" id="entry-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="danger hidden" id="delete-entry">Delete</button>
+        <button type="button" class="secondary close-dialog">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="finish-dialog" aria-labelledby="finish-dialog-title">
+    <form method="dialog" id="finish-form">
+      <div class="dialog-head">
+        <h2 id="finish-dialog-title">Save time</h2>
+        <button type="button" class="icon-button close-dialog" aria-label="Close">×</button>
+      </div>
+      <label>Description (optional)<input id="finish-description" type="text" maxlength="500" placeholder="What did you work on?" autofocus></label>
+      <label>Project (required)
+        <select id="finish-project" class="project-select" required>
+          <option value="" disabled selected>Choose a project</option>
+        </select>
+      </label>
+      <p class="form-error" id="finish-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="secondary close-dialog">Later</button>
+        <button id="finish-save" type="submit" class="primary">Save time</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="project-dialog"><form method="dialog" id="project-form"><div class="dialog-head"><h2 id="project-dialog-title">New project</h2><button type="button" class="icon-button close-dialog">×</button></div><label>Name<input id="project-name" type="text" maxlength="120" required></label><label>Client (optional)<input id="project-client" type="text" maxlength="120"></label><label>Color<input id="project-color" type="color" value="#344b5c"></label><label class="check-label hidden" id="archive-label"><input id="project-archived" type="checkbox"> Archived</label><p class="form-error" id="project-error"></p><div class="dialog-actions"><button type="button" class="secondary close-dialog">Cancel</button><button type="submit" class="primary">Save project</button></div></form></dialog>
   <div id="toast" role="status" aria-live="polite"></div>
   <script type="module">import init from '/pkg/clockify_client.js'; init().catch(error => { document.getElementById('toast').textContent = 'Could not load the interface. Please restart the app.'; document.getElementById('toast').classList.add('show'); console.error(error); });</script>

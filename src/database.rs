@@ -32,11 +32,24 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS entries (
             id INTEGER PRIMARY KEY, description TEXT NOT NULL DEFAULT '',
             project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
-            start_utc TEXT NOT NULL, end_utc TEXT, billable INTEGER NOT NULL DEFAULT 0,
+            start_utc TEXT NOT NULL, end_utc TEXT, pending_stop_utc TEXT, billable INTEGER NOT NULL DEFAULT 0,
             created_utc TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_entries_start ON entries(start_utc DESC);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_one_running ON entries((1)) WHERE end_utc IS NULL;",
     )?;
+    {
+        let tx =
+            rusqlite::Transaction::new_unchecked(&con, rusqlite::TransactionBehavior::Immediate)?;
+        let has_pending_stop: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name='pending_stop_utc')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_pending_stop {
+            tx.execute("ALTER TABLE entries ADD COLUMN pending_stop_utc TEXT", [])?;
+        }
+        tx.commit()?;
+    }
     if con.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get::<_, i64>(0))? == 0 {
         let seeds: Vec<Value> = serde_json::from_str(include_str!("../projects.seed.json"))?;
         let tx = con.unchecked_transaction()?;
@@ -54,8 +67,8 @@ pub fn state(con: &Connection) -> Result<State> {
         .query_map([], |r| Ok(Project { id:r.get(0)?, name:r.get(1)?, color:r.get(2)?, archived:r.get(3)?, billable:r.get(4)?, client:r.get(5)? }))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // Include every record so reports and exports never silently omit older history.
-    let entries = con.prepare("SELECT e.id,e.description,e.project_id,e.start_utc,e.end_utc,e.billable,e.created_utc,p.name,p.color FROM entries e LEFT JOIN projects p ON p.id=e.project_id ORDER BY e.start_utc DESC,e.id DESC")?
-        .query_map([], |r| Ok(Entry { id:r.get(0)?, description:r.get(1)?, project_id:r.get(2)?, start_utc:r.get(3)?, end_utc:r.get(4)?, billable:r.get(5)?, created_utc:r.get(6)?, project_name:r.get(7)?, project_color:r.get(8)? }))?
+    let entries = con.prepare("SELECT e.id,e.description,e.project_id,e.start_utc,e.end_utc,e.billable,e.created_utc,p.name,p.color,e.pending_stop_utc FROM entries e LEFT JOIN projects p ON p.id=e.project_id ORDER BY e.start_utc DESC,e.id DESC")?
+        .query_map([], |r| Ok(Entry { id:r.get(0)?, description:r.get(1)?, project_id:r.get(2)?, start_utc:r.get(3)?, end_utc:r.get(4)?, billable:r.get(5)?, created_utc:r.get(6)?, project_name:r.get(7)?, project_color:r.get(8)?, pending_stop_utc:r.get(9)? }))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(State {
         projects,
@@ -106,18 +119,59 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
             let desc = description(p)?;
             let pid = project_id(&tx, &p["project_id"])?;
             let time = now();
-            tx.execute(
-                "UPDATE entries SET end_utc=? WHERE end_utc IS NULL",
-                [&time],
+            let running: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE end_utc IS NULL)",
+                [],
+                |row| row.get(0),
             )?;
+            if running {
+                bail!("Finish the current timer before starting another");
+            }
             tx.execute("INSERT INTO entries(description,project_id,start_utc,billable,created_utc) VALUES(?,?,?,?,?)", params![desc,pid,time,flag(&p["billable"]),time])?;
             json!({"id":tx.last_insert_rowid()})
         }
-        ("POST", "/api/timer/stop") => {
-            tx.execute(
-                "UPDATE entries SET end_utc=? WHERE end_utc IS NULL",
-                [now()],
-            )?;
+        ("POST", "/api/timer/prepare-stop" | "/api/timer/stop") => {
+            struct ActiveTimer {
+                id: i64,
+                description: String,
+                project_id: Option<i64>,
+                pending_stop: Option<String>,
+            }
+            let active = tx.query_row(
+                "SELECT id,description,project_id,pending_stop_utc FROM entries WHERE end_utc IS NULL",
+                [],
+                |row| Ok(ActiveTimer {
+                    id: row.get(0)?,
+                    description: row.get(1)?,
+                    project_id: row.get(2)?,
+                    pending_stop: row.get(3)?,
+                }),
+            ).optional()?.context("This timer is no longer active")?;
+            if p.get("id").is_some_and(|id| id.as_i64() != Some(active.id)) {
+                bail!("This timer is no longer active");
+            }
+            let desc = if p.get("description").is_some() {
+                description(p)?
+            } else {
+                active.description
+            };
+            let pid = match p.get("project_id") {
+                Some(value) => project_id(&tx, value)?,
+                None => active.project_id,
+            };
+            if path == "/api/timer/prepare-stop" {
+                tx.execute(
+                    "UPDATE entries SET pending_stop_utc=?,description=?,project_id=? WHERE id=? AND pending_stop_utc IS NULL",
+                    params![now(), desc, pid, active.id],
+                )?;
+            } else {
+                let pid = pid.context("Choose a project before saving the timer")?;
+                let end = active.pending_stop.unwrap_or_else(now);
+                tx.execute(
+                    "UPDATE entries SET end_utc=?,pending_stop_utc=NULL,description=?,project_id=? WHERE id=?",
+                    params![end, desc, pid, active.id],
+                )?;
+            }
             json!({"ok":true})
         }
         ("POST", "/api/entries") => {
@@ -151,10 +205,14 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
                 .trim_start_matches("/api/entries/")
                 .parse()
                 .context("Invalid entry")?;
-            let old=tx.query_row("SELECT description,project_id,start_utc,end_utc,billable FROM entries WHERE id=?",[id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,i64>(4)?))).optional()?.context("Entry not found")?;
+            let old=tx.query_row("SELECT description,project_id,start_utc,end_utc,billable,pending_stop_utc FROM entries WHERE id=?",[id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?))).optional()?.context("Entry not found")?;
             if method == "DELETE" {
                 tx.execute("DELETE FROM entries WHERE id=?", [id])?;
             } else {
+                if old.5.is_some() {
+                    bail!("Use the timer's Save time dialog to finish this entry");
+                }
+                let was_running = old.3.is_none();
                 let start = if let Some(v) = p.get("start") {
                     instant(v)?
                 } else {
@@ -178,6 +236,9 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
                 } else {
                     old.1
                 };
+                if was_running && end.is_some() && pid.is_none() {
+                    bail!("Choose a project before saving the timer");
+                }
                 let bill = p.get("billable").map(flag).unwrap_or(old.4);
                 tx.execute("UPDATE entries SET description=?,project_id=?,start_utc=?,end_utc=?,billable=? WHERE id=?",params![desc,pid,start,end,bill,id])?;
             }
