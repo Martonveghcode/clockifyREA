@@ -13,6 +13,8 @@ use web_sys::{
     HtmlSelectElement, PointerEvent,
 };
 
+mod auto_tracking;
+
 #[derive(Default)]
 struct Ui {
     state: State,
@@ -20,9 +22,12 @@ struct Ui {
     entry: Option<i64>,
     finish: Option<i64>,
     project: Option<i64>,
+    auto_group: Option<i64>,
+    timer_draft: Option<(String, Option<i64>)>,
     toast: u64,
     edit: u64,
     desktop: bool,
+    manual_entry_window: bool,
     resize: Option<Gesture>,
     entry_drag: Option<EntryDrag>,
 }
@@ -237,6 +242,16 @@ async fn refresh() -> Result<(), String> {
     let v = api("/api/state", "GET", None).await?;
     let state: State = serde_json::from_value(v).map_err(|e| e.to_string())?;
     UI.with_borrow_mut(|u| {
+        if state.active_auto_entry.is_some() && u.state.active_auto_entry.is_none() {
+            u.timer_draft = Some((val("timer-description"), val("timer-project").parse().ok()));
+        } else if state.active_auto_entry.is_none() && u.state.active_auto_entry.is_some() {
+            if let Some((description, project)) = u.timer_draft.take() {
+                if active_timer(&state).is_none() {
+                    set_val("timer-description", &description);
+                    set_project_options("timer-project", &state, project, "＋ Project", false);
+                }
+            }
+        }
         if let Some(entry) = active_timer(&state) {
             let previous = active_timer(&u.state);
             if previous.is_none_or(|old| {
@@ -297,15 +312,18 @@ fn update_timer() {
     UI.with_borrow(|u| {
         let running = active_timer(&u.state);
         let pending = running.is_some_and(|entry| entry.pending_stop_utc.is_some());
+        let automatic = u.state.active_auto_entry.is_some();
         let b = el("timer-button");
         let (caption, label) = match (running.is_some(), pending) {
             (_, true) => ("SAVE", "Finish saving timer"),
+            (true, false) if automatic => ("STOP", "Stop auto tracking"),
             (true, false) => ("STOP", "Stop timer"),
             (false, false) => ("START", "Start timer"),
         };
         text("timer-button", caption);
         class(&b, "running", running.is_some() && !pending);
         class(&b, "pending", pending);
+        class(&el("auto-timer-indicator"), "hidden", !automatic);
         let _ = b.set_attribute("aria-label", label);
         let _ = b.set_attribute("title", label);
         text(
@@ -316,10 +334,10 @@ fn update_timer() {
         );
         el("timer-description")
             .unchecked_ref::<HtmlInputElement>()
-            .set_disabled(pending);
+            .set_disabled(pending || automatic);
         el("timer-project")
             .unchecked_ref::<HtmlSelectElement>()
-            .set_disabled(pending);
+            .set_disabled(pending || automatic);
         let now = Date::new_0();
         // Calendar arithmetic preserves local midnight across DST and month boundaries.
         let monday = Date::new_with_year_month_day(
@@ -511,6 +529,7 @@ fn render() {
         render_entries(&u.state);
         render_reports(&u.state);
         render_projects(&u.state);
+        auto_tracking::render(&u.state);
     });
     update_timer();
 }
@@ -571,9 +590,86 @@ fn open_entry(entry: Option<Entry>) {
         .unchecked_ref::<HtmlInputElement>()
         .set_required(entry.as_ref().is_none_or(|e| e.end_utc.is_some()));
     class(&el("delete-entry"), "hidden", entry.is_none());
+    disabled("entry-save", false);
     text("entry-error", "");
     dialog("entry-dialog", true);
     keep_entry_dialog_on_screen();
+}
+
+async fn close_manual_entry_window() -> Result<(), String> {
+    api("/api/window/manual-entry/close", "POST", Some(json!({})))
+        .await
+        .map(|_| ())
+}
+
+async fn save_entry_form() -> Result<(), String> {
+    let editing = UI.with_borrow(|u| u.entry);
+    let start = date(&val("entry-start"));
+    let end_value = val("entry-end");
+    let end = (!end_value.is_empty()).then(|| date(&end_value));
+    if start.get_time().is_nan()
+        || (editing.is_none() && end.is_none())
+        || end
+            .as_ref()
+            .is_some_and(|d| d.get_time().is_nan() || d.get_time() <= start.get_time())
+    {
+        return Err("Choose valid start and end times".to_owned());
+    }
+    let payload = json!({
+        "description":val("entry-description"),
+        "project_id":pid("entry-project"),
+        "start":String::from(start.to_iso_string()),
+        "end":end.map(|d| String::from(d.to_iso_string()))
+    });
+    if UI.with_borrow(|u| u.manual_entry_window) {
+        api("/api/entries", "POST", Some(payload)).await?;
+        if let Err(error) = close_manual_entry_window().await {
+            text("entry-error", &format!("Time entry saved. {error}"));
+        }
+        return Ok(());
+    }
+
+    let path = editing
+        .map(|id| format!("/api/entries/{id}"))
+        .unwrap_or_else(|| "/api/entries".into());
+    save(
+        &path,
+        if editing.is_some() { "PUT" } else { "POST" },
+        payload,
+    )
+    .await?;
+    UI.with_borrow(|u| {
+        if let Some(entry) = active_timer(&u.state).filter(|entry| Some(entry.id) == editing) {
+            set_val("timer-description", &entry.description);
+            set_project_options(
+                "timer-project",
+                &u.state,
+                entry.project_id,
+                "＋ Project",
+                false,
+            );
+        }
+    });
+    dialog("entry-dialog", false);
+    toast("Time entry saved");
+    Ok(())
+}
+
+fn submit_entry_form() {
+    if el("entry-save")
+        .unchecked_ref::<HtmlButtonElement>()
+        .disabled()
+    {
+        return;
+    }
+    disabled("entry-save", true);
+    text("entry-error", "");
+    spawn_local(async {
+        if let Err(error) = save_entry_form().await {
+            text("entry-error", &error);
+            disabled("entry-save", false);
+        }
+    });
 }
 
 fn position_entry_dialog(left: f64, top: f64) {
@@ -772,7 +868,9 @@ fn task(f: impl std::future::Future<Output = Result<(), String>> + 'static) {
 async fn running_details() -> Result<(), String> {
     let id = UI.with_borrow(|u| {
         active_timer(&u.state)
-            .filter(|entry| entry.pending_stop_utc.is_none())
+            .filter(|entry| {
+                entry.pending_stop_utc.is_none() && u.state.active_auto_entry != Some(entry.id)
+            })
             .map(|e| e.id)
     });
     if let Some(id) = id.filter(|_| {
@@ -834,7 +932,12 @@ fn open_finish_timer() {
 }
 
 fn timer_clicked() {
-    let running = UI.with_borrow(|u| active_timer(&u.state).cloned());
+    let (running, automatic) = UI.with_borrow(|u| {
+        (
+            active_timer(&u.state).cloned(),
+            u.state.active_auto_entry.is_some(),
+        )
+    });
     if running
         .as_ref()
         .is_some_and(|entry| entry.pending_stop_utc.is_some())
@@ -848,7 +951,11 @@ fn timer_clicked() {
     task(async move {
         let path = if let Some(entry) = &running {
             details["id"] = json!(entry.id);
-            "/api/timer/prepare-stop"
+            if automatic {
+                "/api/auto-tracking/stop"
+            } else {
+                "/api/timer/prepare-stop"
+            }
         } else {
             "/api/timer/start"
         };
@@ -856,7 +963,7 @@ fn timer_clicked() {
         disabled("timer-button", false);
         if result.is_err() {
             let _ = refresh().await;
-        } else if running.is_some() {
+        } else if running.is_some() && !automatic {
             open_finish_timer();
         }
         result
@@ -902,15 +1009,26 @@ fn click(event: Event) {
     }
     if button.class_list().contains("close-dialog") {
         if let Ok(Some(d)) = button.closest("dialog") {
-            d.unchecked_ref::<HtmlDialogElement>().close();
+            if UI.with_borrow(|u| u.manual_entry_window) {
+                task(close_manual_entry_window());
+            } else {
+                d.unchecked_ref::<HtmlDialogElement>().close();
+            }
         }
         return;
     }
     let id = button.id();
     match id.as_str() {
         "timer-button" => timer_clicked(),
+        "manual-button" | "compact-manual" if UI.with_borrow(|u| u.desktop) => task(async {
+            api("/api/window/manual-entry/open", "POST", Some(json!({})))
+                .await
+                .map(|_| ())
+        }),
         "manual-button" | "compact-manual" => open_entry(None),
         "new-project-button" => open_project(None),
+        "new-auto-group" => auto_tracking::open_group(None),
+        "delete-auto-group" => auto_tracking::delete_group(),
         "this-week" => set_range("week"),
         "this-month" => set_range("month"),
         "export-button" => {
@@ -958,7 +1076,9 @@ fn click(event: Event) {
                 let id = button
                     .get_attribute("data-id")
                     .and_then(|s| s.parse::<i64>().ok());
-                if action == "edit-project" {
+                if action == "edit-auto-group" {
+                    auto_tracking::open_group(id);
+                } else if action == "edit-project" {
                     open_project(UI.with_borrow(|u| {
                         u.state.projects.iter().find(|p| Some(p.id) == id).cloned()
                     }));
@@ -966,7 +1086,11 @@ fn click(event: Event) {
                     UI.with_borrow(|u| u.state.entries.iter().find(|e| Some(e.id) == id).cloned())
                 {
                     if action == "edit-entry" {
-                        open_entry(Some(e));
+                        if UI.with_borrow(|u| u.state.active_auto_entry == Some(e.id)) {
+                            toast("Stop auto tracking before editing this entry");
+                        } else {
+                            open_entry(Some(e));
+                        }
                     } else if action == "continue" {
                         if UI.with_borrow(|u| {
                             active_timer(&u.state)
@@ -1000,34 +1124,41 @@ fn submit(event: Event) {
         submit_finished_timer();
         return;
     }
-    if id != "entry-form" && id != "project-form" {
+    if id == "entry-form" {
+        event.prevent_default();
+        submit_entry_form();
+        return;
+    }
+    if id == "auto-group-form" {
+        event.prevent_default();
+        auto_tracking::submit_group();
+        return;
+    }
+    if id != "project-form" {
         return;
     }
     event.prevent_default();
     spawn_local(async move {
-        let result=async{if id=="entry-form"{
-        let editing=UI.with_borrow(|u|u.entry);let start=date(&val("entry-start"));let end=if val("entry-end").is_empty(){None}else{Some(date(&val("entry-end")))};
-        if start.get_time().is_nan() || (editing.is_none()&&end.is_none()) || end.as_ref().is_some_and(|d|d.get_time().is_nan()||d.get_time()<=start.get_time()){return Err("Choose valid start and end times".to_owned());}
-        let p=json!({"description":val("entry-description"),"project_id":pid("entry-project"),"start":String::from(start.to_iso_string()),"end":end.map(|d|String::from(d.to_iso_string()))});
-        let path=editing.map(|i|format!("/api/entries/{i}")).unwrap_or_else(||"/api/entries".into());save(&path,if editing.is_some(){"PUT"}else{"POST"},p).await?;UI.with_borrow(|u|{
-            if let Some(entry) = active_timer(&u.state).filter(|entry| Some(entry.id)==editing) {
-                set_val("timer-description", &entry.description);
-                set_project_options("timer-project", &u.state, entry.project_id, "＋ Project", false);
+        let editing = UI.with_borrow(|u| u.project);
+        let payload = json!({
+            "name":val("project-name"),"client":val("project-client"),
+            "color":val("project-color"),"archived":checked("project-archived")
+        });
+        let path = editing
+            .map(|id| format!("/api/projects/{id}"))
+            .unwrap_or_else(|| "/api/projects".into());
+        match save(
+            &path,
+            if editing.is_some() { "PUT" } else { "POST" },
+            payload,
+        )
+        .await
+        {
+            Ok(()) => {
+                dialog("project-dialog", false);
+                toast("Project saved");
             }
-        });dialog("entry-dialog",false);toast("Time entry saved");
-    }else{
-        let editing=UI.with_borrow(|u|u.project);let p=json!({"name":val("project-name"),"client":val("project-client"),"color":val("project-color"),"archived":checked("project-archived")});
-        let path=editing.map(|i|format!("/api/projects/{i}")).unwrap_or_else(||"/api/projects".into());save(&path,if editing.is_some(){"PUT"}else{"POST"},p).await?;dialog("project-dialog",false);toast("Project saved");
-    }Ok::<_,String>(())}.await;
-        if let Err(e) = result {
-            text(
-                if id == "entry-form" {
-                    "entry-error"
-                } else {
-                    "project-error"
-                },
-                &e,
-            );
+            Err(error) => text("project-error", &error),
         }
     });
 }
@@ -1152,9 +1283,31 @@ fn pointer(event: Event) {
 
 #[wasm_bindgen(start)]
 pub fn start() {
-    UI.with_borrow_mut(|u| u.page = "tracker".into());
     listen(doc().as_ref(), "click", click);
     listen(doc().as_ref(), "submit", submit);
+    // Wry provides window.ipc only in the native WebView.
+    let desktop = js_sys::Reflect::has(win().as_ref(), &JsValue::from_str("ipc")).unwrap_or(false);
+    if desktop && win().location().search().as_deref() == Ok("?manual-entry") {
+        UI.with_borrow_mut(|u| u.manual_entry_window = true);
+        class(doc().body().unwrap().as_ref(), "manual-entry-window", true);
+        listen(el("entry-dialog").as_ref(), "cancel", |event| {
+            event.prevent_default();
+            task(close_manual_entry_window());
+        });
+        task(async {
+            let data = api("/api/state", "GET", None).await?;
+            let state = serde_json::from_value(data).map_err(|e| e.to_string())?;
+            UI.with_borrow_mut(|u| u.state = state);
+            open_entry(None);
+            Ok(())
+        });
+        return;
+    }
+
+    UI.with_borrow_mut(|u| {
+        u.page = "tracker".into();
+        u.desktop = desktop;
+    });
     listen(doc().as_ref(), "input", |e| {
         let id = e
             .target()
@@ -1202,22 +1355,21 @@ pub fn start() {
         window_mode();
         keep_entry_dialog_on_screen();
     });
-    disabled("window-mode", true);
-    let _ = el("window-mode").set_attribute("title", "Resize using the desktop app");
-    task(async {
-        let data = api("/api/window", "GET", None).await?;
-        if data["desktop"] == true {
-            UI.with_borrow_mut(|u| u.desktop = true);
-            class(doc().body().unwrap().as_ref(), "desktop", true);
-            disabled("window-mode", false);
-            window_mode();
-        }
-        Ok(())
-    });
+    if desktop {
+        class(doc().body().unwrap().as_ref(), "desktop", true);
+        window_mode();
+        listen(win().as_ref(), "manual-entry-closed", |_| task(refresh()));
+    } else {
+        disabled("window-mode", true);
+        let _ = el("window-mode").set_attribute("title", "Resize using the desktop app");
+    }
     set_range("week");
     task(async {
         refresh().await?;
         open_finish_timer();
+        if UI.with_borrow(|u| u.state.auto_tracking_supported) {
+            auto_tracking::watch();
+        }
         Ok(())
     });
     gloo_timers::callback::Interval::new(1000, update_timer).forget();

@@ -1,5 +1,5 @@
 use crate::{
-    database,
+    auto_tracking, database,
     desktop::{self, Bridge},
 };
 use anyhow::{bail, Context, Result};
@@ -75,10 +75,29 @@ pub fn start(
         .to_ip()
         .context("Missing listener address")?
         .port();
+    #[cfg(windows)]
+    let tracking_lock = {
+        let mut path = db.as_os_str().to_owned();
+        path.push(".auto-tracking.lock");
+        let lock = desktop::file_lock(Path::new(&path))?;
+        if lock.is_some() {
+            auto_tracking::finish_on_exit(&mut con, None)?;
+        }
+        lock
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
     let worker = thread::spawn(move || {
+        #[cfg(windows)]
+        let mut next_check = std::time::Instant::now();
         while !stopping.load(Ordering::Relaxed) {
+            #[cfg(windows)]
+            if tracking_lock.is_some() && std::time::Instant::now() >= next_check {
+                next_check = std::time::Instant::now() + auto_tracking::INTERVAL;
+                if let Err(error) = auto_tracking::poll(&mut con) {
+                    eprintln!("Auto tracking check failed: {error:#}");
+                }
+            }
             let mut req = match server.recv_timeout(Duration::from_millis(100)) {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
@@ -98,6 +117,7 @@ pub fn start(
                 if method == "GET" {
                     let data = match path.as_str() {
                         "/api/state" => serde_json::to_value(database::state(&con)?)?,
+                        "/api/auto-tracking/active" => json!(auto_tracking::active_entry(&con)?),
                         "/api/health" => {
                             json!({"ok":true,"app":"clockifyREA","version":env!("CARGO_PKG_VERSION")})
                         }
@@ -201,6 +221,12 @@ pub fn start(
                 .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
                 .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap());
             let _ = req.respond(response);
+        }
+        #[cfg(windows)]
+        if tracking_lock.is_some() {
+            if let Err(error) = auto_tracking::finish_on_exit(&mut con, Some(&database::now())) {
+                eprintln!("Could not finish auto tracking on exit: {error:#}");
+            }
         }
     });
     Ok(RunningServer {
