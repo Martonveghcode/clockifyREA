@@ -118,18 +118,15 @@ fn is_opera_gx(pid: u32) -> bool {
     let Some((table, bytes)) = query(r"\VarFileInfo\Translation") else {
         return false;
     };
-    unsafe { std::slice::from_raw_parts(table, bytes / 2) }
-        .chunks_exact(2)
-        .any(|translation| {
-            let key = format!(
-                r"\StringFileInfo\{:04x}{:04x}\ProductName",
-                translation[0], translation[1]
-            );
-            query(&key).is_some_and(|(product, len)| {
-                String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(product, len) })
-                    .starts_with("Opera GX")
-            })
+    let table = unsafe { std::slice::from_raw_parts(table, bytes / 2) };
+    let (translations, _) = table.as_chunks::<2>();
+    translations.iter().any(|[language, code_page]| {
+        let key = format!(r"\StringFileInfo\{language:04x}{code_page:04x}\ProductName");
+        query(&key).is_some_and(|(product, len)| {
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(product, len) })
+                .starts_with("Opera GX")
         })
+    })
 }
 
 struct Com;
