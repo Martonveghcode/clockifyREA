@@ -44,6 +44,8 @@ pub struct AutoTrackingGroup {
     pub name: String,
     pub project_id: i64,
     pub executables: Vec<String>,
+    #[serde(default)]
+    pub website_prefixes: Vec<String>,
 }
 
 pub fn hms(seconds: i64) -> String {

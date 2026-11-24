@@ -93,7 +93,8 @@ dialog{border:1px solid #d9e1e7;border-radius:4px;padding:0;width:min(94vw,500px
   color: #536573;
 }
 
-#auto-group-executables {
+#auto-group-executables,
+#auto-group-websites {
   width: 100%;
   padding: 8px;
   border: 1px solid #d9e1e7;
@@ -102,6 +103,12 @@ dialog{border:1px solid #d9e1e7;border-radius:4px;padding:0;width:min(94vw,500px
   font: inherit;
   font-size: 13px;
   resize: vertical;
+}
+
+.auto-group-hint {
+  color: #536573;
+  font-size: 12px;
+  margin: -4px 0 12px;
 }
 
 .project-select::picker(select) {

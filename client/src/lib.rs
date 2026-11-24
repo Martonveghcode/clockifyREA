@@ -1059,14 +1059,17 @@ fn click(event: Event) {
             window_mode();
             result.map(|_| ())
         }),
-        "window-minimize" | "window-close" => {
-            let path = if id == "window-close" {
-                "/api/window/close"
-            } else {
-                "/api/window/minimize"
-            };
-            task(async move { api(path, "POST", Some(json!({}))).await.map(|_| ()) });
-        }
+        "window-close" => task(async {
+            let _ = running_details().await;
+            api("/api/window/close", "POST", Some(json!({})))
+                .await
+                .map(|_| ())
+        }),
+        "window-minimize" => task(async {
+            api("/api/window/minimize", "POST", Some(json!({})))
+                .await
+                .map(|_| ())
+        }),
         "browser-link" if UI.with_borrow(|u| u.desktop) => {
             event.prevent_default(); // Wry opens target=_blank in the system browser.
             let _ = win().open_with_url_and_target("/", "_blank");

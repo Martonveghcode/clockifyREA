@@ -12,7 +12,6 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
 };
 use tiny_http::{Header, Request, Response, Server};
 
@@ -24,12 +23,14 @@ const CLIENT_WASM: &[u8] = include_bytes!("../web/pkg/clockify_client_bg.wasm");
 
 pub struct RunningServer {
     pub port: u16,
+    listener: Arc<Server>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.listener.unblock();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -68,8 +69,11 @@ pub fn start(
     source: PathBuf,
 ) -> Result<RunningServer> {
     let mut con = database::open(db)?;
-    let server = Server::http(("127.0.0.1", port))
-        .map_err(|e| anyhow::anyhow!("Could not bind localhost port {port}: {e}"))?;
+    let listener = Arc::new(
+        Server::http(("127.0.0.1", port))
+            .map_err(|e| anyhow::anyhow!("Could not bind localhost port {port}: {e}"))?,
+    );
+    let server = Arc::clone(&listener);
     let port = server
         .server_addr()
         .to_ip()
@@ -89,16 +93,30 @@ pub fn start(
     let stopping = stop.clone();
     let worker = thread::spawn(move || {
         #[cfg(windows)]
-        let mut next_check = std::time::Instant::now();
+        let mut next_check = tracking_lock.as_ref().map(|_| std::time::Instant::now());
+        #[cfg(windows)]
+        let mut browser = auto_tracking::opera::Browser::default();
         while !stopping.load(Ordering::Relaxed) {
             #[cfg(windows)]
-            if tracking_lock.is_some() && std::time::Instant::now() >= next_check {
-                next_check = std::time::Instant::now() + auto_tracking::INTERVAL;
-                if let Err(error) = auto_tracking::poll(&mut con) {
+            if let Some(check) = next_check
+                .as_mut()
+                .filter(|time| std::time::Instant::now() >= **time)
+            {
+                *check = std::time::Instant::now() + auto_tracking::INTERVAL;
+                if let Err(error) = auto_tracking::poll(&mut con, &mut browser) {
                     eprintln!("Auto tracking check failed: {error:#}");
                 }
             }
-            let mut req = match server.recv_timeout(Duration::from_millis(100)) {
+            #[cfg(windows)]
+            let timeout =
+                next_check.map(|time| time.saturating_duration_since(std::time::Instant::now()));
+            #[cfg(not(windows))]
+            let timeout: Option<std::time::Duration> = None;
+            let request = match timeout {
+                Some(wait) => server.recv_timeout(wait),
+                None => server.recv().map(Some),
+            };
+            let mut req = match request {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
                 Err(_) => break,
@@ -231,6 +249,7 @@ pub fn start(
     });
     Ok(RunningServer {
         port,
+        listener,
         stop,
         worker: Some(worker),
     })

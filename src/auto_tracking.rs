@@ -7,11 +7,17 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 #[cfg(windows)]
+pub(crate) mod opera;
+mod website;
+#[cfg(any(windows, test))]
+use website::{WebsiteActivity, WebsitePrefix};
+
+#[cfg(windows)]
 pub(crate) const INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn rules(con: &Connection, only_active_projects: bool) -> Result<Vec<(AutoTrackingGroup, bool)>> {
     let mut stmt = con.prepare(
-        "SELECT g.id,g.name,g.project_id,g.executables,g.paused FROM auto_tracking_groups g
+        "SELECT g.id,g.name,g.project_id,g.executables,g.paused,g.website_prefixes FROM auto_tracking_groups g
          JOIN projects p ON p.id=g.project_id WHERE NOT ? OR p.archived=0 ORDER BY g.id",
     )?;
     let rows = stmt.query_map([only_active_projects], |row| {
@@ -21,16 +27,18 @@ fn rules(con: &Connection, only_active_projects: bool) -> Result<Vec<(AutoTracki
             row.get(2)?,
             row.get::<_, String>(3)?,
             row.get(4)?,
+            row.get::<_, String>(5)?,
         ))
     })?;
     rows.map(|row| {
-        let (id, name, project_id, executables, paused) = row?;
+        let (id, name, project_id, executables, paused, website_prefixes) = row?;
         Ok((
             AutoTrackingGroup {
                 id,
                 name,
                 project_id,
                 executables: serde_json::from_str(&executables)?,
+                website_prefixes: serde_json::from_str(&website_prefixes)?,
             },
             paused,
         ))
@@ -73,9 +81,6 @@ fn executable_names(value: &Value) -> Result<Vec<String>> {
             names.push(name.to_owned());
         }
     }
-    if names.is_empty() {
-        bail!("Add at least one executable");
-    }
     Ok(names)
 }
 
@@ -97,21 +102,49 @@ pub(crate) fn save_group(
     {
         bail!("Choose an active project");
     }
-    let names = serde_json::to_string(&executable_names(&payload["executables"])?)?;
+    let previous = id
+        .map(|id| {
+            con.query_row(
+                "SELECT executables,website_prefixes FROM auto_tracking_groups WHERE id=?",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .context("Auto-tracking group not found")
+        })
+        .transpose()?;
+    let executables = match payload.get("executables") {
+        Some(value) => executable_names(value)?,
+        None => previous
+            .as_ref()
+            .map(|(names, _)| serde_json::from_str(names))
+            .transpose()?
+            .unwrap_or_default(),
+    };
+    let websites = match payload.get("website_prefixes") {
+        Some(value) => website::prefixes(value)?,
+        None => previous
+            .as_ref()
+            .map(|(_, websites)| serde_json::from_str(websites))
+            .transpose()?
+            .unwrap_or_default(),
+    };
+    if executables.is_empty() && websites.is_empty() {
+        bail!("Add at least one executable or website prefix");
+    }
+    let names = serde_json::to_string(&executables)?;
+    let websites = serde_json::to_string(&websites)?;
     if let Some(id) = id {
-        let updated = con.execute(
-            "UPDATE auto_tracking_groups SET name=?,project_id=?,executables=?,
-             paused=CASE WHEN executables=? THEN paused ELSE 0 END WHERE id=?",
-            params![name, project_id, names, names, id],
+        con.execute(
+            "UPDATE auto_tracking_groups SET name=?,project_id=?,executables=?,website_prefixes=?,
+             paused=CASE WHEN executables=? AND website_prefixes=? THEN paused ELSE 0 END WHERE id=?",
+            params![name, project_id, names, websites, names, websites, id],
         )?;
-        if updated == 0 {
-            bail!("Auto-tracking group not found");
-        }
         Ok(id)
     } else {
         con.execute(
-            "INSERT INTO auto_tracking_groups(name,project_id,executables) VALUES(?,?,?)",
-            params![name, project_id, names],
+            "INSERT INTO auto_tracking_groups(name,project_id,executables,website_prefixes) VALUES(?,?,?,?)",
+            params![name, project_id, names, websites],
         )?;
         Ok(con.last_insert_rowid())
     }
@@ -213,7 +246,7 @@ mod tests {
     }
 
     fn tick(con: &mut Connection, second: u32, running: &[&str]) {
-        reconcile(con, &at(second), |wanted| {
+        reconcile(con, &at(second), &WebsiteActivity::Unobserved, |wanted| {
             Ok(running
                 .iter()
                 .map(|name| name.to_lowercase())
@@ -221,6 +254,93 @@ mod tests {
                 .collect())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn website_prefixes_track_only_matching_hosts_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut con = open(&dir.path().join("clockify.sqlite3")).unwrap();
+        let project = state(&con).unwrap().projects[0].id;
+        let group = mutate(
+            &mut con,
+            "POST",
+            "/api/auto-tracking/groups",
+            &json!({
+                "name": "Website work",
+                "project_id": project,
+                "website_prefixes": ["Example.com/projects/", " example.com/projects/ "],
+            }),
+        )
+        .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let saved = &state(&con).unwrap().auto_tracking_groups[0];
+        assert!(saved.executables.is_empty());
+        assert_eq!(saved.website_prefixes, ["example.com/projects/"]);
+
+        let sample = |con: &mut Connection, second, url: &str| {
+            let website = WebsiteActivity::Tab(Some(url::Url::parse(url).unwrap()));
+            reconcile(con, &at(second), &website, |_| {
+                unreachable!("website-only group")
+            })
+            .unwrap();
+            active_entry(con).unwrap()
+        };
+        assert_eq!(
+            sample(&mut con, 0, "https://example.com.evil/projects/1"),
+            None
+        );
+        assert_eq!(sample(&mut con, 10, "https://example.com/Projects/1"), None);
+        let first = sample(&mut con, 20, "https://example.com/projects/1").unwrap();
+        assert_eq!(
+            sample(&mut con, 30, "https://example.com/projects/2"),
+            Some(first)
+        );
+        mutate(
+            &mut con,
+            "POST",
+            "/api/auto-tracking/stop",
+            &json!({"id": first}),
+        )
+        .unwrap();
+        tick(&mut con, 40, &[]);
+        assert_eq!(sample(&mut con, 50, "https://example.com/projects/2"), None);
+        assert_eq!(sample(&mut con, 60, "https://example.com/home"), None);
+        assert!(sample(&mut con, 70, "http://example.com/projects/3").is_some());
+
+        mutate(
+            &mut con,
+            "PUT",
+            &format!("/api/auto-tracking/groups/{group}"),
+            &json!({"name": "Mixed rules", "project_id": project, "executables": ["Code.exe"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            state(&con).unwrap().auto_tracking_groups[0].website_prefixes,
+            ["example.com/projects/"],
+        );
+        tick(&mut con, 80, &["Code.exe"]);
+        assert!(active_entry(&con).unwrap().is_some());
+    }
+
+    #[test]
+    fn opening_a_pre_website_database_preserves_executable_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clockify.sqlite3");
+        let mut con = open(&path).unwrap();
+        let project = state(&con).unwrap().projects[0].id;
+        let id = add_group(&mut con, "Legacy group", project, &["Code.exe"]);
+        con.execute_batch("ALTER TABLE auto_tracking_groups DROP COLUMN website_prefixes")
+            .unwrap();
+        drop(con);
+
+        let mut con = open(&path).unwrap();
+        let group = &groups(&con).unwrap()[0];
+        assert_eq!(group.id, id);
+        assert_eq!(group.executables, ["Code.exe"]);
+        assert!(group.website_prefixes.is_empty());
+        tick(&mut con, 0, &["Code.exe"]);
+        assert!(active_entry(&con).unwrap().is_some());
     }
 
     #[test]
@@ -356,6 +476,7 @@ mod tests {
 fn reconcile(
     con: &mut Connection,
     time: &str,
+    website: &WebsiteActivity,
     running_executables: impl FnOnce(&HashSet<String>) -> Result<HashSet<String>>,
 ) -> Result<()> {
     let tx = con.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -371,11 +492,22 @@ fn reconcile(
     };
     let mut matching = Vec::new();
     for (group, paused) in groups {
-        let running = group
+        let app_running = group
             .executables
             .iter()
             .any(|name| detected.contains(&name.to_lowercase()));
-        if paused && !running {
+        let website_running = match website {
+            WebsiteActivity::Tab(Some(url)) => group
+                .website_prefixes
+                .iter()
+                .filter_map(|value| WebsitePrefix::parse(value).ok())
+                .any(|prefix| prefix.matches(url)),
+            _ => false,
+        };
+        let running = app_running || website_running;
+        let website_unknown =
+            !group.website_prefixes.is_empty() && matches!(website, WebsiteActivity::Unobserved);
+        if paused && !running && !website_unknown {
             tx.execute(
                 "UPDATE auto_tracking_groups SET paused=0 WHERE id=?",
                 [group.id],
@@ -431,8 +563,21 @@ fn reconcile(
 }
 
 #[cfg(windows)]
-pub(crate) fn poll(con: &mut Connection) -> Result<()> {
-    reconcile(con, &crate::database::now(), windows::running_executables)
+pub(crate) fn poll(con: &mut Connection, browser: &mut opera::Browser) -> Result<()> {
+    let has_websites: bool = con.query_row(
+        "SELECT EXISTS(SELECT 1 FROM auto_tracking_groups g JOIN projects p ON p.id=g.project_id
+         WHERE p.archived=0 AND g.website_prefixes<>'[]')",
+        [],
+        |row| row.get(0),
+    )?;
+    let time = crate::database::now();
+    let website = if has_websites {
+        browser.active_tab()
+    } else {
+        *browser = opera::Browser::default();
+        WebsiteActivity::Unobserved
+    };
+    reconcile(con, &time, &website, windows::running_executables)
 }
 
 #[cfg(windows)]

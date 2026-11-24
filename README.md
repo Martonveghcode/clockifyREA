@@ -14,7 +14,7 @@ The supplied transparent red R logo is embedded in the executable for Windows an
 
 Every manual or startup launch opens a 400 by 620 pixel window near the lower-left corner of the rightmost portrait display, with a 6 pixel left margin and 16 pixel bottom margin above the taskbar. If there is no portrait display, it uses the primary display. Dimensions are clamped to the available work area, and coordinates handle mixed display scaling and negative monitor origins.
 
-The separate Windows title bar is removed. Drag the empty space in the app header to move the window; use the small minus and close buttons in that same header. Drag an edge to resize down to 320 by 380. Use the diagonal-arrow button in the top-right to smoothly switch between compact and expanded sizes. The interface switches layouts at a 600 pixel content width. Launching the shortcut again brings the existing window back to its compact launch position instead of starting another instance.
+Drag the empty space in the app header to move the window. Drag an edge to resize down to 320 by 380, or use the diagonal-arrow button to switch between compact and expanded sizes. The minus button minimizes to the taskbar. The X closes the interface to the Windows system tray and releases its WebView while manual timers and auto tracking continue. Click the red R in the tray to reopen the window, or right-click it and choose **Quit clockifyREA** to exit. The icon may be under the taskbar's hidden icons arrow.
 
 The accent color is `#344b5c`. The timer box has an opaque white background and no glass effect or shadow. There is no activity capture, workspace card, Clockify logo, header clock, breadcrumb, or storage-status footer.
 
@@ -22,15 +22,17 @@ There is no update banner, billable option or recent-entry counter in the interf
 
 ## Auto tracking
 
-In expanded view, open **Auto tracking** below **Projects** and add a group. Choose a project and enter the executable names, one per line. The group name appears as the time entry description.
+In expanded view, open **Auto tracking** below **Projects** and add a group. Choose a project and enter executable names, Opera GX website prefixes, or both, one per line. A group matches when any rule matches. The group name becomes the time entry description.
 
-On Windows, clockifyREA checks every 10 seconds while it is open, including when minimized. Any listed app running in the same Windows session keeps its group active, including background processes. When several groups match, the current timer continues. If no group is already tracking, the first matching group in the list starts. Manual timers take priority. Stopping an automatic timer pauses its group until all of its listed apps close.
+Enter a domain such as `example.com` to track that host or a prefix such as `example.com/projects/` to track URLs beginning with that path. ClockifyREA checks every 10 seconds, including in the tray. Executable rules include background processes in the same Windows session. Website rules check the selected tab while Opera GX is in the foreground.
+
+When several groups match, the current automatic timer continues. If no group is tracking, the first matching group starts. Manual timers take priority. Stopping an automatic timer pauses its group until the listed apps close and Opera GX leaves the matching page, as applicable to the group's rules.
 
 ## Data
 
-Existing data remains at `%LOCALAPPDATA%\ClockifyLocal\clockify-local.sqlite3`. Renaming or updating the app does not reset it. The 18 original project names seed only an empty database. Project colors and all existing entries are preserved. The source and seed files in Hermes Sync are separate from the live database. Close the app before copying the database for backup.
+Existing data remains at `%LOCALAPPDATA%\ClockifyLocal\clockify-local.sqlite3`. Renaming or updating the app does not reset it. The 18 original project names seed only an empty database. Project colors and all existing entries are preserved. The source and seed files in Hermes Sync are separate from the live database. Quit the app from the tray before copying the database for backup.
 
-While the app is open, the same interface is available at `http://127.0.0.1:8765`. Closing the desktop window stops the server. No cloud sync or Clockify time-history import is performed.
+While the app is running, including in the tray, the same interface is available at `http://127.0.0.1:8765`. No cloud sync or Clockify time-history import is performed.
 
 ## Development
 
@@ -40,8 +42,8 @@ Run `powershell -ExecutionPolicy Bypass -File .\build_windows.ps1 -Check` to com
 
 After building, run `cargo test --locked -p clockifyREA -p clockify-model` for database, HTTP and desktop geometry tests. Run `smoke_windows.ps1` for an isolated packaged-executable check. GitHub Actions runs these checks on Windows and uploads the executable as an artifact.
 
-For an isolated development server, use `dist\clockifyREA.exe --no-browser --port 8766 --db work\test-data\clockify-local.sqlite3`. `--web-only` opens the interface in the default browser; the default mode opens the frameless desktop window. Closing the desktop window stops its server. Use Ctrl+C to stop a console development server. On non-Windows systems the browser server can be compiled, while native desktop integration is Windows-specific.
+For an isolated development server, use `dist\clockifyREA.exe --no-browser --port 8766 --db work\test-data\clockify-local.sqlite3`. `--web-only` opens the interface in the default browser. The default mode opens the frameless desktop window. Use Ctrl+C to stop a console development server. On non-Windows systems the browser server can be compiled, while native desktop integration is Windows-specific.
 
-The Rust database code opens the original SQLite schema directly. No migration, time-history import or live-data reset is required. Running timers, IDs, colors, clients, archived status and hidden billing flags survive the update. Only an empty projects table receives the original 18 seeds. Reports and CSV exports use all stored entries, including history beyond the old 500-entry limit. Tests use temporary databases and never access the live database.
+The Rust database code opens existing SQLite data and applies schema updates automatically. Running timers, IDs, colors, clients, archived status and hidden billing flags survive the update. Only an empty projects table receives the original 18 seeds. Reports and CSV exports use all stored entries, including history beyond the old 500-entry limit. Tests use temporary databases and never access the live database.
 
 Source layout: `src/` contains the native server, SQLite and Windows shell; `client/` contains the Rust WebAssembly interface; `shared/` contains typed records and formatting/export helpers; `web/` contains the retained HTML/CSS and generated `pkg/` assets. Build the client before using `cargo run` or native Cargo checks, because its generated assets are embedded at compile time.

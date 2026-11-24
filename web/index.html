@@ -28,7 +28,7 @@
         <a class="toolbar-button" id="browser-link" href="/" target="_blank" title="Open in browser" aria-label="Open in browser">↗</a>
         <button class="toolbar-button" id="window-mode" title="Expand window" aria-label="Expand window"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/></svg></button>
         <button class="toolbar-button native-window-button" id="window-minimize" title="Minimize" aria-label="Minimize">−</button>
-        <button class="toolbar-button native-window-button" id="window-close" title="Close" aria-label="Close">×</button>
+        <button class="toolbar-button native-window-button" id="window-close" title="Close to system tray" aria-label="Close to system tray">×</button>
       </div>
     </header>
     <section class="content page" id="tracker-page">
@@ -56,7 +56,7 @@
     </section>
     <section class="content page hidden" id="auto-tracking-page">
       <div class="page-heading">
-        <div><h1>Auto tracking</h1><p id="auto-tracking-help">Checks for running apps every 10 seconds while clockifyREA is open.</p></div>
+        <div><h1>Auto tracking</h1><p id="auto-tracking-help">Checks running apps and the active Opera GX tab every 10 seconds, including in the system tray.</p></div>
         <button class="primary" id="new-auto-group" disabled>＋ Add group</button>
       </div>
       <div class="panel auto-groups" id="auto-groups"></div>
@@ -111,7 +111,11 @@
       </div>
       <label>Group name<input id="auto-group-name" type="text" maxlength="120" placeholder="Programming" required></label>
       <label>Project<select id="auto-group-project" class="project-select" required></select></label>
-      <label>Executable names (one per line)<textarea id="auto-group-executables" rows="4" maxlength="8000" placeholder="Codex.exe&#10;Code.exe" required></textarea></label>
+      <label>Executable names (one per line)<textarea id="auto-group-executables" rows="3" maxlength="8000" placeholder="Codex.exe&#10;Code.exe"></textarea></label>
+      <label>Opera GX website prefixes (one per line)
+        <textarea id="auto-group-websites" rows="3" maxlength="8000" placeholder="example.com&#10;github.com/my-project/" aria-describedby="auto-group-website-help"></textarea>
+      </label>
+      <p id="auto-group-website-help" class="auto-group-hint">Use a domain or the beginning of a page URL. A group starts when any of its rules match.</p>
       <p class="form-error" id="auto-group-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="danger hidden" id="delete-auto-group">Delete group</button>

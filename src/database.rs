@@ -40,7 +40,8 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS auto_tracking_groups (
             id INTEGER PRIMARY KEY, name TEXT NOT NULL,
             project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-            executables TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0);
+            executables TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0,
+            website_prefixes TEXT NOT NULL DEFAULT '[]');
         CREATE TABLE IF NOT EXISTS auto_tracking_session (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
@@ -56,6 +57,17 @@ pub fn open(path: &Path) -> Result<Connection> {
         )?;
         if !has_pending_stop {
             tx.execute("ALTER TABLE entries ADD COLUMN pending_stop_utc TEXT", [])?;
+        }
+        let has_website_prefixes: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('auto_tracking_groups') WHERE name='website_prefixes')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_website_prefixes {
+            tx.execute(
+                "ALTER TABLE auto_tracking_groups ADD COLUMN website_prefixes TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
         }
         tx.commit()?;
     }

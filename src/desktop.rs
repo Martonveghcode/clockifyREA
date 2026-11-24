@@ -135,6 +135,9 @@ pub fn call(bridge: &Bridge, action: &str, payload: Value) -> Result<Value> {
 }
 
 #[cfg(windows)]
+mod tray;
+
+#[cfg(windows)]
 mod windows {
     use super::*;
     use tao::{
@@ -151,6 +154,11 @@ mod windows {
             MONITOR_DEFAULTTONEAREST,
         },
     };
+
+    enum DesktopEvent {
+        Command(Command),
+        Tray(tray::Action),
+    }
 
     fn monitor(handle: HMONITOR) -> Option<Monitor> {
         let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
@@ -214,7 +222,7 @@ mod windows {
 
     impl ManualEntryWindow {
         fn open(
-            target: &EventLoopWindowTarget<Command>,
+            target: &EventLoopWindowTarget<DesktopEvent>,
             owner: &Window,
             url: &str,
         ) -> Result<Self> {
@@ -262,15 +270,53 @@ mod windows {
         }
     }
 
-    fn close_manual_entry(editor: &mut Option<ManualEntryWindow>, main_view: &wry::WebView) {
+    fn close_manual_entry(
+        editor: &mut Option<ManualEntryWindow>,
+        main_view: Option<&wry::WebView>,
+    ) {
         if editor.take().is_some() {
-            let _ =
-                main_view.evaluate_script("window.dispatchEvent(new Event('manual-entry-closed'))");
+            if let Some(main_view) = main_view {
+                let _ = main_view
+                    .evaluate_script("window.dispatchEvent(new Event('manual-entry-closed'))");
+            }
         }
     }
 
+    fn create_view(window: &Window, url: &str) -> Result<wry::WebView> {
+        let navigation_root = format!("{url}/");
+        Ok(wry::WebViewBuilder::new()
+            .with_url(url)
+            .with_background_color((245, 246, 247, 255))
+            .with_navigation_handler(move |next| next.starts_with(&navigation_root))
+            .with_new_window_req_handler(|url, _| {
+                let _ = webbrowser::open(&url);
+                wry::NewWindowResponse::Deny
+            })
+            .build(window)?)
+    }
+
+    fn show_window(window: &Window, view: &mut Option<wry::WebView>, url: &str) -> Result<()> {
+        if view.is_none() {
+            *view = Some(create_view(window, url)?);
+        }
+        window.set_minimized(false);
+        window.set_visible(true);
+        window.set_focus();
+        Ok(())
+    }
+
+    fn hide_window(
+        window: &Window,
+        view: &mut Option<wry::WebView>,
+        editor: &mut Option<ManualEntryWindow>,
+    ) {
+        window.set_visible(false);
+        drop(editor.take());
+        drop(view.take());
+    }
+
     pub fn run(url: String, db: std::path::PathBuf, source: std::path::PathBuf) -> Result<()> {
-        let event_loop = EventLoopBuilder::<Command>::with_user_event().build();
+        let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
         let b = launch_bounds(&monitors(), true);
         let icon =
@@ -285,7 +331,12 @@ mod windows {
             .with_window_icon(Some(tao::window::Icon::from_rgba(icon.into_raw(), iw, ih)?))
             .build(&event_loop)?;
         set_bounds(&window, b);
-        let bridge: Bridge = std::sync::Arc::new(move |c| proxy.send_event(c).is_ok());
+        let tray_proxy = proxy.clone();
+        let mut tray = Some(tray::Tray::new(window.hwnd() as _, move |action| {
+            let _ = tray_proxy.send_event(DesktopEvent::Tray(action));
+        })?);
+        let bridge: Bridge =
+            std::sync::Arc::new(move |c| proxy.send_event(DesktopEvent::Command(c)).is_ok());
         let port = url.rsplit(':').next().unwrap_or("8765").parse()?;
         // Listen before WebView2 starts navigating to the embedded interface.
         let mut server = Some(crate::server::start(
@@ -294,37 +345,42 @@ mod windows {
             Some(bridge),
             source.clone(),
         )?);
-        let origin = url.clone();
-        let webview = wry::WebViewBuilder::new()
-            .with_url(&url)
-            .with_background_color((245, 246, 247, 255))
-            .with_navigation_handler(move |next| {
-                next == origin || next.starts_with(&(origin.clone() + "/"))
-            })
-            .with_new_window_req_handler(|url, _| {
-                let _ = webbrowser::open(&url);
-                wry::NewWindowResponse::Deny
-            })
-            .build(&window)?;
+        let mut webview = Some(create_view(&window, &url)?);
         let mut manual_entry: Option<ManualEntryWindow> = None;
         let mut animation: Option<(Bounds, Bounds, std::time::Instant)> = None;
         let mut close_at: Option<std::time::Instant> = None;
         event_loop.run(move |event, target, flow| {
-            *flow = if animation.is_some() || close_at.is_some() {
+            *flow = if animation.is_some() {
                 ControlFlow::WaitUntil(std::time::Instant::now() + Duration::from_millis(12))
+            } else if let Some(time) = close_at {
+                ControlFlow::WaitUntil(time)
             } else {
                 ControlFlow::Wait
             };
             match event {
-                Event::LoopDestroyed => drop(server.take()),
+                Event::LoopDestroyed => {
+                    drop(tray.take());
+                    drop(server.take());
+                }
                 Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
-                    if window_id == window.id() {
-                        *flow = ControlFlow::Exit;
+                    if window_id == window.id() && tray.as_ref().is_some_and(tray::Tray::ensure_icon) {
+                        close_at = None;
+                        animation = None;
+                        hide_window(&window, &mut webview, &mut manual_entry);
                     } else if manual_entry.as_ref().is_some_and(|editor| editor.window.id() == window_id) {
-                        close_manual_entry(&mut manual_entry, &webview);
+                        close_manual_entry(&mut manual_entry, webview.as_ref());
                     }
                 }
-                Event::UserEvent(c) => {
+                Event::UserEvent(DesktopEvent::Tray(tray::Action::Open)) => {
+                    close_at = None;
+                    if let Err(error) = show_window(&window, &mut webview, &url) {
+                        eprintln!("Could not reopen clockifyREA: {error:#}");
+                    }
+                }
+                Event::UserEvent(DesktopEvent::Tray(tray::Action::Quit)) => {
+                    *flow = ControlFlow::Exit;
+                }
+                Event::UserEvent(DesktopEvent::Command(c)) => {
                     // Native dragging can run a nested OS event loop; release the HTTP worker first.
                     if c.action == "/api/window/drag" {
                         let _ = c.reply.send(Ok(json!({"ok": true})));
@@ -338,11 +394,13 @@ mod windows {
                                 "frame":{"caption":false,"client_width":window.inner_size().width,"client_height":window.inner_size().height}
                             })),
                             "/api/activate" => {
+                                close_at = None;
                                 animation = None;
-                                window.set_minimized(false);
-                                set_bounds(&window, launch_bounds(&monitors(), true));
-                                window.set_visible(true);
-                                window.set_focus();
+                                if webview.is_some() {
+                                    window.set_minimized(false);
+                                    set_bounds(&window, launch_bounds(&monitors(), true));
+                                }
+                                show_window(&window, &mut webview, &url)?;
                             }
                             "/api/window/toggle" => {
                                 let start = bounds(&window);
@@ -358,15 +416,24 @@ mod windows {
                             }
                             "/api/window/minimize" => window.set_minimized(true),
                             "/api/window/manual-entry/open" => {
+                                if webview.is_none() {
+                                    show_window(&window, &mut webview, &url)?;
+                                }
                                 if let Some(editor) = &manual_entry {
                                     editor.window.set_focus();
                                 } else {
                                     manual_entry = Some(ManualEntryWindow::open(target, &window, &url)?);
                                 }
                             }
-                            "/api/window/manual-entry/close" => close_manual_entry(&mut manual_entry, &webview),
-                            // Let the HTTP response reach the caller before stopping the process.
-                            "/api/window/close" => close_at = Some(std::time::Instant::now() + Duration::from_millis(100)),
+                            "/api/window/manual-entry/close" => close_manual_entry(&mut manual_entry, webview.as_ref()),
+                            "/api/window/close" => {
+                                if !tray.as_ref().is_some_and(tray::Tray::ensure_icon) {
+                                    bail!("The Windows notification area is unavailable");
+                                }
+                                animation = None;
+                                // Give the close request time to return before destroying its view.
+                                close_at = Some(std::time::Instant::now() + Duration::from_millis(100));
+                            }
                             "/api/update/open" => { webbrowser::open(source.to_string_lossy().as_ref())?; }
                             _ => bail!("Unknown desktop control"),
                         }
@@ -376,7 +443,8 @@ mod windows {
                 }
                 Event::MainEventsCleared => {
                     if close_at.is_some_and(|time| std::time::Instant::now() >= time) {
-                        *flow = ControlFlow::Exit;
+                        close_at = None;
+                        hide_window(&window, &mut webview, &mut manual_entry);
                     }
                     if let Some((start, target, time)) = animation {
                         let t = (time.elapsed().as_secs_f64() / 0.288).min(1.0);

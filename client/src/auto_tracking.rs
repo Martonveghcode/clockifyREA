@@ -9,7 +9,7 @@ pub(super) fn render(state: &State) {
     if !state.auto_tracking_supported {
         text(
             "auto-tracking-help",
-            "Auto tracking uses Windows executable names and requires Windows.",
+            "Auto tracking for apps and Opera GX websites requires Windows.",
         );
         return;
     }
@@ -24,15 +24,29 @@ pub(super) fn render(state: &State) {
                 }
             })
             .unwrap_or_default();
+        let _ = write!(
+            rows,
+            "<div class=\"auto-group-row\"><div><strong>{}</strong><p>{}</p>",
+            esc(&group.name),
+            esc(&project_name),
+        );
+        for (label, rules) in [
+            ("Apps", &group.executables),
+            ("Opera GX", &group.website_prefixes),
+        ] {
+            if !rules.is_empty() {
+                let _ = write!(rows, "<p>{}: {}</p>", label, esc(&rules.join(", ")));
+            }
+        }
         let _ = write!(rows,
-            "<div class=\"auto-group-row\"><div><strong>{}</strong><p>{}</p><p>{}</p></div><button type=\"button\" class=\"secondary\" data-action=\"edit-auto-group\" data-id=\"{}\" aria-label=\"Edit {}\">Edit</button></div>",
-            esc(&group.name), esc(&project_name), esc(&group.executables.join(", ")), group.id, esc(&group.name),
+            "</div><button type=\"button\" class=\"secondary\" data-action=\"edit-auto-group\" data-id=\"{}\" aria-label=\"Edit {}\">Edit</button></div>",
+            group.id, esc(&group.name),
         );
     }
     html(
         "auto-groups",
         if rows.is_empty() {
-            "<div class=\"empty\">Add a group to track apps under a project.</div>"
+            "<div class=\"empty\">Add a group to track apps or Opera GX websites under a project.</div>"
         } else {
             &rows
         },
@@ -69,6 +83,13 @@ pub(super) fn open_group(id: Option<i64>) {
         el("auto-group-executables")
             .unchecked_ref::<HtmlTextAreaElement>()
             .set_value(&group.map(|g| g.executables.join("\n")).unwrap_or_default());
+        el("auto-group-websites")
+            .unchecked_ref::<HtmlTextAreaElement>()
+            .set_value(
+                &group
+                    .map(|g| g.website_prefixes.join("\n"))
+                    .unwrap_or_default(),
+            );
         class(&el("delete-auto-group"), "hidden", group.is_none());
         text("auto-group-error", "");
         dialog("auto-group-dialog", true);
@@ -106,7 +127,18 @@ pub(super) fn submit_group() {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .collect::<Vec<_>>();
-    let payload = json!({"name": val("auto-group-name"), "project_id": pid("auto-group-project"), "executables": executables});
+    let websites = el("auto-group-websites")
+        .unchecked_ref::<HtmlTextAreaElement>()
+        .value();
+    let website_prefixes = websites
+        .lines()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .collect::<Vec<_>>();
+    let payload = json!({
+        "name": val("auto-group-name"), "project_id": pid("auto-group-project"),
+        "executables": executables, "website_prefixes": website_prefixes,
+    });
     if let Some(id) = editing {
         change_group(format!("{GROUPS}/{id}"), "PUT", payload);
     } else {
