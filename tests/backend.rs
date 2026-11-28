@@ -283,6 +283,84 @@ fn manual_entries_projects_validation_and_complete_history() {
 }
 
 #[test]
+fn tracker_loads_recent_and_requested_history_without_limiting_reports_or_timers() {
+    let dir = scratch();
+    let path = dir.path().join("data.sqlite3");
+    let con = db(&path);
+    con.execute_batch(
+        "INSERT INTO entries(id,start_utc,end_utc,created_utc) VALUES
+         (1,'2026-10-26T23:00:00Z','2026-10-27T00:00:00Z','2026-10-27T00:00:00Z'),
+         (2,'2026-10-27T08:00:00Z','2026-10-27T09:00:00Z','2026-10-27T08:00:00Z');
+         INSERT INTO entries(id,start_utc,created_utc)
+         VALUES(3,'2026-10-01T12:00:00Z','2026-10-01T12:00:00Z');
+         WITH RECURSIVE history(id) AS (
+             SELECT 4 UNION ALL SELECT id+1 FROM history WHERE id<27
+         )
+         INSERT INTO entries(id,start_utc,end_utc,created_utc)
+         SELECT id,'2026-10-26T20:00:00Z','2026-10-26T21:00:00Z','2026-10-26T20:00:00Z'
+         FROM history;",
+    )
+    .unwrap();
+    let app = server::start(0, &path, None, dir.path().into()).unwrap();
+    let tracker = |older| {
+        let (status, body) = call(
+            app.port,
+            "GET",
+            &format!("/api/tracker?since=2026-10-27T00:00:00%2B01:00&older={older}"),
+            json!({}),
+            "",
+        );
+        assert_eq!(status, 200);
+        serde_json::from_value::<clockify_model::TrackerState>(body).unwrap()
+    };
+    let ids = |snapshot: &clockify_model::TrackerState| {
+        snapshot
+            .state
+            .entries
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>()
+    };
+
+    let initial = tracker(0);
+    assert_eq!(ids(&initial), [2, 1]);
+    assert!(initial.has_older_entries);
+    assert_eq!(initial.running.unwrap().id, 3);
+
+    let next = tracker(20);
+    assert_eq!(
+        ids(&next),
+        [2, 1].into_iter().chain((8..=27).rev()).collect::<Vec<_>>()
+    );
+    assert!(next.has_older_entries);
+
+    let last = tracker(40);
+    assert_eq!(last.state.entries.len(), 27);
+    assert_eq!(last.state.entries.last().unwrap().id, 3);
+    assert!(!last.has_older_entries);
+
+    let (_, report) = call(
+        app.port,
+        "GET",
+        "/api/report-entries?from=2026-10-01T00:00:00Z&before=2026-10-26T23:00:00Z",
+        json!({}),
+        "",
+    );
+    let report = report.as_array().unwrap();
+    assert_eq!(report.len(), 25);
+    assert_eq!(report.last().unwrap()["id"], 3);
+
+    con.execute(
+        "UPDATE entries SET pending_stop_utc='2026-10-27T09:00:00Z' WHERE id=3",
+        [],
+    )
+    .unwrap();
+    let pending = tracker(40);
+    assert_eq!(pending.state.entries.len(), 26);
+    assert!(pending.running.unwrap().pending_stop_utc.is_some());
+}
+
+#[test]
 fn http_contract_and_origin_guards() {
     let dir = scratch();
     let s = server::start(0, &dir.path().join("data.sqlite3"), None, dir.path().into()).unwrap();

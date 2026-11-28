@@ -44,6 +44,13 @@ pub struct State {
     pub voice_jobs: Vec<VoiceJob>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TrackerState {
+    pub state: State,
+    pub running: Option<Entry>,
+    pub has_older_entries: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct VoiceJob {
     pub id: i64,

@@ -1,7 +1,7 @@
 use crate::{auto_tracking, voice};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
-use clockify_model::{Entry, Project, State};
+use clockify_model::{Entry, Project, State, TrackerState};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
@@ -93,18 +93,62 @@ pub fn open(path: &Path) -> Result<Connection> {
 }
 
 pub fn state(con: &Connection) -> Result<State> {
+    let mut state = state_metadata(con)?;
+    state.entries = query_entries(con, "", [])?;
+    Ok(state)
+}
+
+pub fn tracker_state(con: &Connection, since: Option<&str>, older: u32) -> Result<TrackerState> {
+    let mut state = state_metadata(con)?;
+    let running = query_entries(con, "WHERE e.end_utc IS NULL", [])?.pop();
+    let mut has_older_entries = false;
+    if let Some(since) = since {
+        state.entries = query_entries(
+            con,
+            "WHERE e.start_utc >= ? AND e.pending_stop_utc IS NULL",
+            [since],
+        )?;
+        let mut older_entries = query_entries_with_limit(
+            con,
+            "WHERE e.start_utc < ? AND e.pending_stop_utc IS NULL",
+            params![since, i64::from(older) + 1],
+            "LIMIT ?",
+        )?;
+        has_older_entries = older_entries.len() > older as usize;
+        older_entries.truncate(older as usize);
+        state.entries.append(&mut older_entries);
+    }
+    Ok(TrackerState {
+        state,
+        running,
+        has_older_entries,
+    })
+}
+
+pub fn report_entries(con: &Connection, from: Option<&str>, before: &str) -> Result<Vec<Entry>> {
+    match from {
+        Some(from) => query_entries(
+            con,
+            "WHERE e.start_utc >= ? AND e.start_utc < ? AND e.pending_stop_utc IS NULL",
+            [from, before],
+        ),
+        None => query_entries(
+            con,
+            "WHERE e.start_utc < ? AND e.pending_stop_utc IS NULL",
+            [before],
+        ),
+    }
+}
+
+fn state_metadata(con: &Connection) -> Result<State> {
     // Read queue state before descriptions so a concurrent completion triggers another refresh.
     let voice_jobs = voice::jobs(con)?;
     let projects = con.prepare("SELECT id,name,color,archived,billable,client FROM projects ORDER BY archived,name COLLATE NOCASE")?
         .query_map([], |r| Ok(Project { id:r.get(0)?, name:r.get(1)?, color:r.get(2)?, archived:r.get(3)?, billable:r.get(4)?, client:r.get(5)? }))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // Include every record so reports and exports never silently omit older history.
-    let entries = con.prepare("SELECT e.id,e.description,e.project_id,e.start_utc,e.end_utc,e.billable,e.created_utc,p.name,p.color,e.pending_stop_utc FROM entries e LEFT JOIN projects p ON p.id=e.project_id ORDER BY e.start_utc DESC,e.id DESC")?
-        .query_map([], |r| Ok(Entry { id:r.get(0)?, description:r.get(1)?, project_id:r.get(2)?, start_utc:r.get(3)?, end_utc:r.get(4)?, billable:r.get(5)?, created_utc:r.get(6)?, project_name:r.get(7)?, project_color:r.get(8)?, pending_stop_utc:r.get(9)? }))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(State {
         projects,
-        entries,
+        entries: Vec::new(),
         now: now(),
         auto_tracking_groups: auto_tracking::groups(con)?,
         active_auto_entry: auto_tracking::active_entry(con)?,
@@ -113,6 +157,44 @@ pub fn state(con: &Connection) -> Result<State> {
         voice_auto_record: voice::auto_record(con)?,
         voice_jobs,
     })
+}
+
+fn query_entries(
+    con: &Connection,
+    filter: &str,
+    parameters: impl rusqlite::Params,
+) -> Result<Vec<Entry>> {
+    query_entries_with_limit(con, filter, parameters, "")
+}
+
+fn query_entries_with_limit(
+    con: &Connection,
+    filter: &str,
+    parameters: impl rusqlite::Params,
+    limit: &str,
+) -> Result<Vec<Entry>> {
+    let sql = format!(
+        "SELECT e.id,e.description,e.project_id,e.start_utc,e.end_utc,e.billable,e.created_utc,
+                p.name,p.color,e.pending_stop_utc
+         FROM entries e LEFT JOIN projects p ON p.id=e.project_id
+         {filter} ORDER BY e.start_utc DESC,e.id DESC {limit}"
+    );
+    let mut statement = con.prepare(&sql)?;
+    let rows = statement.query_map(parameters, |r| {
+        Ok(Entry {
+            id: r.get(0)?,
+            description: r.get(1)?,
+            project_id: r.get(2)?,
+            start_utc: r.get(3)?,
+            end_utc: r.get(4)?,
+            billable: r.get(5)?,
+            created_utc: r.get(6)?,
+            project_name: r.get(7)?,
+            project_color: r.get(8)?,
+            pending_stop_utc: r.get(9)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn flag(v: &Value) -> i64 {

@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
     sync::{
@@ -160,8 +161,31 @@ pub fn start(
                     ));
                 }
                 if method == "GET" {
+                    let query = req.url().split_once('?').map_or("", |(_, query)| query);
+                    let query =
+                        url::form_urlencoded::parse(query.as_bytes()).collect::<BTreeMap<_, _>>();
                     let data = match path.as_str() {
                         "/api/state" => serde_json::to_value(database::state(&con)?)?,
+                        "/api/tracker" => {
+                            let since = query
+                                .get("since")
+                                .map(|value| database::instant(&json!(value)))
+                                .transpose()?;
+                            let older = query
+                                .get("older")
+                                .map(|value| value.parse::<u32>().context("Invalid history limit"))
+                                .transpose()?
+                                .unwrap_or(0);
+                            json!(database::tracker_state(&con, since.as_deref(), older)?)
+                        }
+                        "/api/report-entries" => {
+                            let from = query
+                                .get("from")
+                                .map(|value| database::instant(&json!(value)))
+                                .transpose()?;
+                            let before = database::instant(&json!(query.get("before")))?;
+                            json!(database::report_entries(&con, from.as_deref(), &before)?)
+                        }
                         "/api/auto-tracking/active" => json!(auto_tracking::active_entry(&con)?),
                         "/api/voice/jobs" => json!(voice::jobs(&con)?),
                         "/api/voice/provider" => json!(voice::provider(&con)?),

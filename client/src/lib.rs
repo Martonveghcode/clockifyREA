@@ -1,25 +1,34 @@
-use clockify_model::{csv_cell, escape as esc, hm, hms, Entry, Project, State};
+use clockify_model::{csv_cell, escape as esc, hm, hms, Entry, Project, State, TrackerState};
 use gloo_net::http::RequestBuilder;
 use js_sys::{Array, Date};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    fmt::Write,
 };
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{
-    Element, Event, HtmlAnchorElement, HtmlButtonElement, HtmlDialogElement, HtmlInputElement,
-    HtmlSelectElement, PointerEvent,
+    Element, Event, HtmlAnchorElement, HtmlButtonElement, HtmlDialogElement, HtmlElement,
+    HtmlInputElement, HtmlSelectElement, PointerEvent,
 };
 
 mod auto_tracking;
 mod settings;
 mod voice;
 
+const OLDER_ENTRIES_PER_LOAD: u32 = 20;
+
 #[derive(Default)]
 struct Ui {
     state: State,
+    running: Option<Entry>,
+    older_entries: u32,
+    has_older_entries: bool,
+    tracker_revision: u64,
+    report_entries: Vec<Entry>,
+    report_request: u64,
     page: String,
     entry: Option<i64>,
     entry_description: String,
@@ -242,21 +251,58 @@ fn toast(s: &str) {
     });
 }
 async fn refresh() -> Result<(), String> {
-    let v = api("/api/state", "GET", None).await?;
-    let state: State = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    refresh_tracker(0).await
+}
+
+async fn refresh_tracker(add_older: u32) -> Result<(), String> {
+    let requested_older = UI.with_borrow(|u| u.older_entries.saturating_add(add_older));
+    loop {
+        let (older, revision) =
+            UI.with_borrow(|u| (requested_older.max(u.older_entries), u.tracker_revision));
+        let now = Date::new_0();
+        let since = Date::new_with_year_month_day(
+            now.get_full_year(),
+            now.get_month() as i32,
+            now.get_date() as i32 - 6,
+        );
+        let data = api(
+            &format!("/api/tracker?since={}&older={older}", since.to_iso_string()),
+            "GET",
+            None,
+        )
+        .await?;
+        let snapshot: TrackerState = serde_json::from_value(data).map_err(|e| e.to_string())?;
+        // Retry if another refresh applied while this request was in flight.
+        if UI.with_borrow(|u| u.tracker_revision) == revision {
+            apply_tracker(snapshot, older);
+            render();
+            if UI.with_borrow(|u| u.page == "reports") {
+                request_report(false);
+            }
+            return Ok(());
+        }
+    }
+}
+
+fn apply_tracker(snapshot: TrackerState, older: u32) {
+    let TrackerState {
+        state,
+        running,
+        has_older_entries,
+    } = snapshot;
     UI.with_borrow_mut(|u| {
         if state.active_auto_entry.is_some() && u.state.active_auto_entry.is_none() {
             u.timer_draft = Some((val("timer-description"), val("timer-project").parse().ok()));
         } else if state.active_auto_entry.is_none() && u.state.active_auto_entry.is_some() {
             if let Some((description, project)) = u.timer_draft.take() {
-                if active_timer(&state).is_none() {
+                if running.is_none() {
                     set_val("timer-description", &description);
                     set_project_options("timer-project", &state, project, "＋ Project", false);
                 }
             }
         }
-        if let Some(entry) = active_timer(&state) {
-            let previous = active_timer(&u.state);
+        if let Some(entry) = &running {
+            let previous = u.running.as_ref();
             if previous.is_none_or(|old| {
                 old.id != entry.id || old.pending_stop_utc != entry.pending_stop_utc
             }) {
@@ -281,16 +327,57 @@ async fn refresh() -> Result<(), String> {
             }
         }
         u.state = state;
+        u.running = running;
+        u.older_entries = older;
+        u.has_older_entries = has_older_entries;
+        u.tracker_revision += 1;
     });
-    render();
-    Ok(())
 }
 async fn save(path: &str, method: &str, p: Value) -> Result<(), String> {
     api(path, method, Some(p)).await?;
     refresh().await
 }
-fn active_timer(state: &State) -> Option<&Entry> {
-    state.entries.iter().find(|entry| entry.end_utc.is_none())
+async fn load_older_entries() -> Result<(), String> {
+    let button = el("load-older-entries");
+    if button.has_attribute("aria-disabled") || !UI.with_borrow(|u| u.has_older_entries) {
+        return Ok(());
+    }
+    let oldest = UI.with_borrow(|u| {
+        u.state
+            .entries
+            .last()
+            .map(|entry| (entry.start_utc.clone(), entry.id))
+    });
+    let _ = button.set_attribute("aria-disabled", "true");
+    text("load-older-entries", "Loading…");
+    let result = refresh_tracker(OLDER_ENTRIES_PER_LOAD).await;
+    let _ = button.remove_attribute("aria-disabled");
+    text("load-older-entries", "Load more");
+    if result.is_ok() {
+        let has_older = UI.with_borrow(|u| u.has_older_entries);
+        if doc().active_element().as_ref() == Some(&button) {
+            let first_added = UI.with_borrow(|u| {
+                u.state
+                    .entries
+                    .iter()
+                    .find(|entry| {
+                        oldest
+                            .as_ref()
+                            .is_none_or(|(start, id)| (&entry.start_utc, entry.id) < (start, *id))
+                    })
+                    .map(|entry| entry.id)
+            });
+            if let Some(row) =
+                first_added.and_then(|id| doc().get_element_by_id(&format!("entry-{id}")))
+            {
+                let _ = row.unchecked_ref::<HtmlElement>().focus();
+            } else if !has_older {
+                let _ = el("tracker-history").unchecked_ref::<HtmlElement>().focus();
+            }
+        }
+        class(&button, "hidden", !has_older);
+    }
+    result
 }
 
 fn set_project_options(id: &str, s: &State, current: Option<i64>, label: &str, required: bool) {
@@ -323,7 +410,7 @@ fn render_selectors(s: &State) {
 }
 fn update_timer() {
     UI.with_borrow(|u| {
-        let running = active_timer(&u.state);
+        let running = u.running.as_ref();
         let pending = running.is_some_and(|entry| entry.pending_stop_utc.is_some());
         let automatic = u.state.active_auto_entry.is_some();
         let b = el("timer-button");
@@ -364,42 +451,39 @@ fn update_timer() {
                 .state
                 .entries
                 .iter()
-                .filter(|e| {
-                    e.pending_stop_utc.is_none()
-                        && date(&e.start_utc).get_time() >= monday.get_time()
-                })
+                .take_while(|entry| date(&entry.start_utc).get_time() >= monday.get_time())
                 .map(seconds)
                 .sum()),
         );
-        each("[data-running-id]", |node| {
-            if let Some(e) = node
-                .get_attribute("data-running-id")
-                .and_then(|id| u.state.entries.iter().find(|e| e.id.to_string() == id))
-            {
+        if let Some(e) = running {
+            each("[data-running-id]", |node| {
                 node.set_text_content(Some(&hms(seconds(e))))
-            }
-        });
+            });
+        }
     });
 }
-fn render_entries(s: &State) {
-    if s.entries
-        .iter()
-        .all(|entry| entry.pending_stop_utc.is_some())
-    {
+fn render_entries(s: &State, has_older: bool) {
+    let scroller = el("tracker-history");
+    let scroll_top = scroller.scroll_top();
+    let load_more = el("load-older-entries");
+    if !load_more.has_attribute("aria-disabled") {
+        class(&load_more, "hidden", !has_older);
+    }
+    if s.entries.is_empty() {
         html(
             "entries",
-            "<div class=\"empty\">No time tracked yet. Start the timer or add time manually.</div>",
+            if has_older {
+                "<div class=\"empty\">No entries in the last 7 days.</div>"
+            } else {
+                "<div class=\"empty\">No time tracked yet. Start the timer or add time manually.</div>"
+            },
         );
         return;
     }
     let mut groups: Vec<(String, Vec<&Entry>)> = Vec::new();
-    for e in s
-        .entries
-        .iter()
-        .filter(|entry| entry.pending_stop_utc.is_none())
-    {
+    for e in &s.entries {
         let k = local_key(&date(&e.start_utc));
-        if let Some((_, rows)) = groups.iter_mut().find(|(d, _)| d == &k) {
+        if let Some((_, rows)) = groups.last_mut().filter(|(d, _)| d == &k) {
             rows.push(e)
         } else {
             groups.push((k, vec![e]));
@@ -437,25 +521,102 @@ fn render_entries(s: &State) {
             } else {
                 &e.description
             };
-            out+=&format!("<div class=\"entry-row\"><div class=\"entry-description {}\" title=\"{}\">{}{voice_status}</div><div class=\"project-chip\">{chip}</div><div class=\"entry-time\">{} – {}</div><div class=\"entry-duration\" {}>{}</div><div class=\"entry-actions\"><button class=\"icon-button\" data-action=\"continue\" data-id=\"{}\" title=\"Continue\">▶</button><button class=\"icon-button\" data-action=\"edit-entry\" data-id=\"{}\" title=\"Edit\">⋯</button></div></div>",if e.description.is_empty(){"muted"}else{""},esc(&e.description),esc(description),time(&e.start_utc),e.end_utc.as_deref().map(time).unwrap_or_else(||"Now".into()),if e.end_utc.is_none(){format!("data-running-id=\"{}\"",e.id)}else{String::new()},hms(seconds(e)),e.id,e.id);
+            let _ = write!(
+                out,
+                r#"<div class="entry-row" id="entry-{id}" tabindex="-1">
+                    <div class="entry-description {description_class}" title="{title}">{description}{voice_status}</div>
+                    <div class="project-chip">{chip}</div>
+                    <div class="entry-time">{start} – {end}</div>
+                    <div class="entry-duration" {running}>{duration}</div>
+                    <div class="entry-actions">
+                        <button class="icon-button" data-action="continue" data-id="{id}" aria-label="Continue" title="Continue">▶</button>
+                        <button class="icon-button" data-action="edit-entry" data-id="{id}" aria-label="Edit" title="Edit">⋯</button>
+                    </div>
+                </div>"#,
+                id = e.id,
+                description_class = if e.description.is_empty() {
+                    "muted"
+                } else {
+                    ""
+                },
+                title = esc(&e.description),
+                description = esc(description),
+                start = time(&e.start_utc),
+                end = e
+                    .end_utc
+                    .as_deref()
+                    .map(time)
+                    .unwrap_or_else(|| "Now".into()),
+                running = if e.end_utc.is_none() {
+                    "data-running-id"
+                } else {
+                    ""
+                },
+                duration = hms(seconds(e)),
+            );
         }
     }
     html("entries", &out);
+    scroller.set_scroll_top(scroll_top);
 }
-fn filtered(s: &State) -> Vec<&Entry> {
+
+fn request_report(reset: bool) {
     let from = val("report-from");
     let to = val("report-to");
-    s.entries
-        .iter()
-        .filter(|e| {
-            let k = local_key(&date(&e.start_utc));
-            e.pending_stop_utc.is_none() && k >= from && k <= to
-        })
-        .collect()
+    let request_id = UI.with_borrow_mut(|u| {
+        u.report_request += 1;
+        if reset {
+            u.report_entries.clear();
+            render_reports(&u.state, &u.report_entries);
+        }
+        u.report_request
+    });
+    let before = date(&format!("{to}T00:00:00"));
+    if before.get_time().is_nan() || from > to {
+        disabled("export-button", false);
+        return;
+    }
+    before.set_date(before.get_date() + 1);
+    let mut path = format!("/api/report-entries?before={}", before.to_iso_string());
+    if !from.is_empty() {
+        let start = date(&format!("{from}T00:00:00"));
+        let _ = write!(path, "&from={}", start.to_iso_string());
+    }
+    disabled("export-button", true);
+    if reset {
+        html(
+            "report-entries",
+            "<div class=\"empty\" role=\"status\">Loading entries…</div>",
+        );
+    }
+    task(async move {
+        let data = api(&path, "GET", None).await;
+        if UI.with_borrow(|u| u.report_request) != request_id {
+            return Ok(());
+        }
+        let rows = data.and_then(|value| serde_json::from_value(value).map_err(|e| e.to_string()));
+        match rows {
+            Ok(rows) => {
+                UI.with_borrow_mut(|u| {
+                    u.report_entries = rows;
+                    render_reports(&u.state, &u.report_entries);
+                });
+                disabled("export-button", false);
+                Ok(())
+            }
+            Err(error) => {
+                html(
+                    "report-entries",
+                    "<div class=\"empty\" role=\"status\">Could not load entries.</div>",
+                );
+                Err(error)
+            }
+        }
+    });
 }
-fn render_reports(s: &State) {
-    let rows = filtered(s);
-    let total: i64 = rows.iter().map(|e| seconds(e)).sum();
+
+fn render_reports(s: &State, rows: &[Entry]) {
+    let total: i64 = rows.iter().map(seconds).sum();
     let from = val("report-from");
     let to = val("report-to");
     let start = date(&format!("{from}T12:00:00"));
@@ -479,7 +640,7 @@ fn render_reports(s: &State) {
     text("report-entry-count", &format!("{} entries", rows.len()));
     let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
     let mut by_project: BTreeMap<Option<i64>, i64> = BTreeMap::new();
-    for e in &rows {
+    for e in rows {
         *by_day.entry(local_key(&date(&e.start_utc))).or_default() += seconds(e);
         *by_project.entry(e.project_id).or_default() += seconds(e);
     }
@@ -553,8 +714,7 @@ fn render_projects(s: &State) {
 fn render() {
     UI.with_borrow(|u| {
         render_selectors(&u.state);
-        render_entries(&u.state);
-        render_reports(&u.state);
+        render_entries(&u.state, u.has_older_entries);
         render_projects(&u.state);
         auto_tracking::render(&u.state);
     });
@@ -563,7 +723,14 @@ fn render() {
 }
 
 fn navigate(page: &str) {
-    UI.with_borrow_mut(|u| u.page = page.into());
+    UI.with_borrow_mut(|u| {
+        if u.page == "reports" && page != "reports" {
+            u.report_entries = Vec::new();
+            u.report_request += 1;
+            html("report-entries", "");
+        }
+        u.page = page.into();
+    });
     each(".page", |e| {
         class(&e, "hidden", e.id() != format!("{page}-page"))
     });
@@ -573,7 +740,7 @@ fn navigate(page: &str) {
         let _ = e.set_attribute("aria-current", if active { "page" } else { "false" });
     });
     if page == "reports" {
-        UI.with_borrow(|u| render_reports(&u.state));
+        request_report(true);
     } else if page == "settings" {
         settings::open();
     }
@@ -700,7 +867,7 @@ async fn save_entry_form() -> Result<(), String> {
     )
     .await?;
     UI.with_borrow(|u| {
-        if let Some(entry) = active_timer(&u.state).filter(|entry| Some(entry.id) == editing) {
+        if let Some(entry) = u.running.as_ref().filter(|entry| Some(entry.id) == editing) {
             set_val("timer-description", &entry.description);
             set_project_options(
                 "timer-project",
@@ -842,7 +1009,9 @@ fn set_range(kind: &str) {
     };
     set_val("report-from", &local_key(&start));
     set_val("report-to", &local_key(&now));
-    UI.with_borrow(|u| render_reports(&u.state));
+    if UI.with_borrow(|u| u.page == "reports") {
+        request_report(true);
+    }
 }
 fn export_csv() -> Result<(), JsValue> {
     let csv = UI.with_borrow(|u| {
@@ -853,7 +1022,7 @@ fn export_csv() -> Result<(), JsValue> {
             "End".into(),
             "Duration (hours)".into(),
         ]];
-        for e in filtered(&u.state) {
+        for e in &u.report_entries {
             rows.push(vec![
                 e.description.clone(),
                 project(&u.state, e.project_id)
@@ -931,7 +1100,8 @@ fn task(f: impl std::future::Future<Output = Result<(), String>> + 'static) {
 }
 async fn running_details() -> Result<(), String> {
     let id = UI.with_borrow(|u| {
-        active_timer(&u.state)
+        u.running
+            .as_ref()
             .filter(|entry| {
                 entry.pending_stop_utc.is_none() && u.state.active_auto_entry != Some(entry.id)
             })
@@ -965,7 +1135,10 @@ fn open_finish_timer() {
         return;
     }
     UI.with_borrow_mut(|u| {
-        let Some(entry) = active_timer(&u.state).filter(|entry| entry.pending_stop_utc.is_some())
+        let Some(entry) = u
+            .running
+            .as_ref()
+            .filter(|entry| entry.pending_stop_utc.is_some())
         else {
             return;
         };
@@ -1012,12 +1185,8 @@ fn close_finish_form() {
 }
 
 fn timer_clicked() {
-    let (running, automatic) = UI.with_borrow(|u| {
-        (
-            active_timer(&u.state).cloned(),
-            u.state.active_auto_entry.is_some(),
-        )
-    });
+    let (running, automatic) =
+        UI.with_borrow(|u| (u.running.clone(), u.state.active_auto_entry.is_some()));
     if running
         .as_ref()
         .is_some_and(|entry| entry.pending_stop_utc.is_some())
@@ -1112,6 +1281,7 @@ fn click(event: Event) {
     let id = button.id();
     match id.as_str() {
         "timer-button" => timer_clicked(),
+        "load-older-entries" => task(load_older_entries()),
         "entry-mic" => voice::toggle(voice::Form::Entry),
         "finish-mic" => voice::toggle(voice::Form::Finish),
         "entry-voice-discard" => voice::discard(voice::Form::Entry),
@@ -1196,7 +1366,8 @@ fn click(event: Event) {
                         }
                     } else if action == "continue" {
                         if UI.with_borrow(|u| {
-                            active_timer(&u.state)
+                            u.running
+                                .as_ref()
                                 .is_some_and(|entry| entry.pending_stop_utc.is_some())
                         }) {
                             open_finish_timer();
@@ -1408,9 +1579,9 @@ pub fn start() {
         UI.with_borrow_mut(|u| u.manual_entry_window = true);
         class(doc().body().unwrap().as_ref(), "manual-entry-window", true);
         task(async {
-            let data = api("/api/state", "GET", None).await?;
-            let state = serde_json::from_value(data).map_err(|e| e.to_string())?;
-            UI.with_borrow_mut(|u| u.state = state);
+            let data = api("/api/tracker", "GET", None).await?;
+            let snapshot: TrackerState = serde_json::from_value(data).map_err(|e| e.to_string())?;
+            UI.with_borrow_mut(|u| u.state = snapshot.state);
             open_entry(None);
             voice::watch();
             Ok(())
@@ -1455,7 +1626,7 @@ pub fn start() {
         match id.as_str() {
             "timer-project" => task(running_details()),
             "show-archived" => UI.with_borrow(|u| render_projects(&u.state)),
-            "report-from" | "report-to" => UI.with_borrow(|u| render_reports(&u.state)),
+            "report-from" | "report-to" => request_report(true),
             _ => {}
         }
     });
@@ -1490,8 +1661,12 @@ pub fn start() {
     gloo_timers::callback::Interval::new(1000, update_timer).forget();
     gloo_timers::callback::Interval::new(60000, || {
         UI.with_borrow(|u| {
-            if u.page == "reports" {
-                render_reports(&u.state);
+            if u.page == "reports"
+                && !el("export-button")
+                    .unchecked_ref::<HtmlButtonElement>()
+                    .disabled()
+            {
+                render_reports(&u.state, &u.report_entries);
             }
         });
     })

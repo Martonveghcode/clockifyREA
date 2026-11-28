@@ -40,8 +40,11 @@
       </div>
       <p id="auto-timer-indicator" class="auto-timer-indicator hidden" role="status">Auto tracking</p>
       <div class="week-summary"><span>This week total</span><strong id="week-total">00:00:00</strong></div>
-      <div class="section-title"><h2>Recent entries</h2></div>
-      <div id="entries" class="entries"></div>
+      <div class="section-title"><h2 id="tracker-history-title">Recent entries</h2></div>
+      <div id="tracker-history" class="tracker-history" role="region" aria-labelledby="tracker-history-title" tabindex="0">
+        <div id="entries" class="entries"></div>
+        <button type="button" id="load-older-entries" class="secondary load-older-entries hidden">Load more</button>
+      </div>
     </section>
     <section class="content page hidden" id="reports-page">
       <div class="page-heading"><div><h1>Reports</h1><p>See where your tracked time goes.</p></div><button class="secondary" id="export-button">↓ Export CSV</button></div>
