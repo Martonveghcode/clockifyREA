@@ -69,7 +69,17 @@
         <h2 id="entry-dialog-title">Add time</h2>
         <button type="button" class="icon-button close-dialog" aria-label="Close">×</button>
       </div>
-      <label>Description<input id="entry-description" type="text" maxlength="500" placeholder="What did you work on?"></label>
+      <div class="description-field">
+        <label for="entry-description">Description</label>
+        <div class="description-controls">
+          <input id="entry-description" type="text" maxlength="500" placeholder="What did you work on?">
+          <button type="button" class="icon-button voice-mic hidden" id="entry-mic" aria-label="Record description" aria-pressed="false" title="Record description">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-3 0h6"/></svg>
+          </button>
+          <button type="button" class="icon-button hidden" id="entry-voice-discard" aria-label="Remove voice recording" title="Remove voice recording">×</button>
+        </div>
+        <div class="voice-feedback"><span id="entry-voice-status" role="status"></span><button type="button" class="voice-retry hidden" id="entry-voice-retry" data-action="retry-voice">Retry</button></div>
+      </div>
       <label>Project<select id="entry-project" class="project-select"><option value="">No project</option></select></label>
       <div class="two-cols">
         <label>Start<input id="entry-start" type="datetime-local" required></label>
@@ -89,7 +99,17 @@
         <h2 id="finish-dialog-title">Save time</h2>
         <button type="button" class="icon-button close-dialog" aria-label="Close">×</button>
       </div>
-      <label>Description (optional)<input id="finish-description" type="text" maxlength="500" placeholder="What did you work on?" autofocus></label>
+      <div class="description-field">
+        <label for="finish-description">Description (optional)</label>
+        <div class="description-controls">
+          <input id="finish-description" type="text" maxlength="500" placeholder="What did you work on?" autofocus>
+          <button type="button" class="icon-button voice-mic hidden" id="finish-mic" aria-label="Record description" aria-pressed="false" title="Record description">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-3 0h6"/></svg>
+          </button>
+          <button type="button" class="icon-button hidden" id="finish-voice-discard" aria-label="Remove voice recording" title="Remove voice recording">×</button>
+        </div>
+        <div class="voice-feedback"><span id="finish-voice-status" role="status"></span><button type="button" class="voice-retry hidden" id="finish-voice-retry" data-action="retry-voice">Retry</button></div>
+      </div>
       <label>Project (required)
         <select id="finish-project" class="project-select" required>
           <option value="" disabled selected>Choose a project</option>

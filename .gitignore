@@ -20,6 +20,7 @@ venv/
 *.db
 *.db-*
 *.auto-tracking.lock
+*.voice.lock
 install.json
 qa-data/
 

@@ -24,6 +24,70 @@ dialog{border:1px solid #d9e1e7;border-radius:4px;padding:0;width:min(94vw,500px
   user-select: none;
 }
 
+.description-field {
+  margin-bottom: 14px;
+}
+
+dialog .description-field label {
+  margin-bottom: 6px;
+}
+
+.description-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.voice-mic {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 33px;
+  min-height: 33px;
+  border: 1px solid #d9e1e7;
+  border-radius: 3px;
+  color: var(--accent);
+}
+
+.voice-mic svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+
+.voice-mic[aria-pressed="true"] {
+  color: #af3333;
+  background: #ffeeee;
+  border-color: #d98b8b;
+}
+
+.voice-feedback,
+.entry-voice-status {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.voice-feedback span:not(:empty) {
+  display: inline-block;
+  margin-top: 5px;
+}
+
+.voice-retry {
+  border: 0;
+  background: transparent;
+  text-decoration: underline;
+  color: #973535;
+  padding: 2px 4px;
+  font-size: 11px;
+}
+
+.entry-voice-status {
+  display: block;
+}
+
 #entry-dialog.moved {
   position: fixed;
   inset: auto;

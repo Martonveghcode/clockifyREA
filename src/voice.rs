@@ -1,0 +1,254 @@
+use anyhow::{Context, Result};
+use clockify_model::{VoiceJob, VoiceStatus};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+
+#[cfg(windows)]
+pub(crate) mod microphone;
+#[cfg(windows)]
+pub(crate) mod worker;
+
+#[cfg(windows)]
+pub(crate) fn request(
+    con: &Connection,
+    microphone: &microphone::Microphone,
+    path: &str,
+    payload: &Value,
+) -> Result<Value> {
+    use microphone::Action;
+    use serde_json::json;
+
+    if path == "/api/voice/retry" {
+        let id = payload["id"].as_i64().context("Invalid voice recording")?;
+        con.execute(
+            "UPDATE voice_jobs SET error=NULL WHERE id=? AND audio IS NOT NULL",
+            [id],
+        )?;
+        return Ok(json!({"ok":true}));
+    }
+    let timer = if payload["timer"].is_null() {
+        None
+    } else {
+        Some(payload["timer"].as_i64().context("Invalid timer")?)
+    };
+    let scope = scope(timer);
+    let action = match path {
+        "/api/voice/prepare" => Action::Prepare,
+        "/api/voice/start" => {
+            validate_draft(con, &scope)?;
+            Action::Start
+        }
+        "/api/voice/stop" => Action::Stop,
+        "/api/voice/discard" => Action::Discard,
+        _ => anyhow::bail!("Not found"),
+    };
+    let recording = microphone.call(action, scope.clone())?;
+    let job = jobs(con)?
+        .into_iter()
+        .find(|job| job.scope.as_deref() == Some(&scope));
+    Ok(json!({"recording":recording,"job":job}))
+}
+
+#[cfg(windows)]
+fn validate_draft(con: &Connection, scope: &str) -> Result<()> {
+    if let Some(timer) = scope.strip_prefix("timer:") {
+        let pending: bool = con.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE id=? AND pending_stop_utc IS NOT NULL)",
+            [timer],
+            |row| row.get(0),
+        )?;
+        if !pending {
+            anyhow::bail!("This timer is no longer waiting to be saved");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn scope(timer: Option<i64>) -> String {
+    timer.map_or_else(|| "manual".into(), |id| format!("timer:{id}"))
+}
+
+pub(crate) fn discard(con: &Connection, scope: &str) -> Result<()> {
+    con.execute("DELETE FROM voice_jobs WHERE scope=?", [scope])?;
+    Ok(())
+}
+
+pub(crate) fn jobs(con: &Connection) -> Result<Vec<VoiceJob>> {
+    let mut stmt = con.prepare(
+        "SELECT id,scope,entry_id,transcript IS NOT NULL,error FROM voice_jobs ORDER BY id",
+    )?;
+    let jobs = stmt
+        .query_map([], |row| {
+            let error: Option<String> = row.get(4)?;
+            let status = if error.is_some() {
+                VoiceStatus::Failed
+            } else if row.get(3)? {
+                VoiceStatus::Ready
+            } else {
+                VoiceStatus::Pending
+            };
+            Ok(VoiceJob {
+                id: row.get(0)?,
+                scope: row.get(1)?,
+                entry_id: row.get(2)?,
+                status,
+                error,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(jobs)
+}
+
+fn apply_transcript(con: &Connection, entry: i64, transcript: &str) -> Result<()> {
+    con.execute(
+        "UPDATE entries SET description=substr(
+            CASE WHEN description='' THEN ?1 ELSE description || ' ' || ?1 END, 1, 500)
+         WHERE id=?2",
+        params![transcript, entry],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn attach(con: &Connection, payload: &Value, scope: &str, entry: i64) -> Result<()> {
+    let Some(clip) = payload.get("voice_id").filter(|id| !id.is_null()) else {
+        return Ok(());
+    };
+    let id = clip.as_i64().context("Invalid voice recording")?;
+    let transcript: Option<String> = con
+        .query_row(
+            "SELECT transcript FROM voice_jobs WHERE id=? AND scope=?",
+            params![id, scope],
+            |row| row.get(0),
+        )
+        .optional()?
+        .context("The voice recording changed. Check the description and save again.")?;
+    if let Some(transcript) = transcript {
+        apply_transcript(con, entry, &transcript)?;
+        con.execute("DELETE FROM voice_jobs WHERE id=?", [id])?;
+    } else {
+        con.execute(
+            "UPDATE voice_jobs SET scope=NULL,entry_id=? WHERE id=?",
+            params![entry, id],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn complete(con: &mut Connection, id: i64, transcript: &str) -> Result<()> {
+    let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let entry = tx
+        .query_row("SELECT entry_id FROM voice_jobs WHERE id=?", [id], |row| {
+            row.get::<_, Option<i64>>(0)
+        })
+        .optional()?;
+    // The activity or draft may have been deleted or re-recorded during inference.
+    match entry {
+        Some(Some(entry)) => {
+            apply_transcript(&tx, entry, transcript)?;
+            tx.execute("DELETE FROM voice_jobs WHERE id=?", [id])?;
+        }
+        Some(None) => {
+            tx.execute(
+                "UPDATE voice_jobs SET transcript=?,audio=NULL WHERE id=?",
+                params![transcript, id],
+            )?;
+        }
+        None => {}
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::{mutate, open, state};
+    use serde_json::json;
+
+    fn add_clip(con: &Connection, scope: &str) -> i64 {
+        con.execute(
+            "INSERT INTO voice_jobs(scope,audio) VALUES(?,X'00')",
+            [scope],
+        )
+        .unwrap();
+        con.last_insert_rowid()
+    }
+
+    #[test]
+    fn manual_entry_saves_while_voice_is_pending_and_recovers_after_restart() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("clockify.sqlite3");
+        let mut con = open(&path).unwrap();
+        let clip = add_clip(&con, "manual");
+        let entry = mutate(
+            &mut con,
+            "POST",
+            "/api/entries",
+            &json!({
+                "description":"Report:", "voice_id":clip,
+                "start":"2026-11-27T13:00:00Z", "end":"2026-11-27T13:05:00Z"
+            }),
+        )
+        .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(state(&con).unwrap().entries[0].description, "Report:");
+        drop(con);
+
+        let mut con = open(&path).unwrap();
+        let recovered = jobs(&con).unwrap().remove(0);
+        assert_eq!(recovered.entry_id, Some(entry));
+        assert_eq!(recovered.status, VoiceStatus::Pending);
+        mutate(
+            &mut con,
+            "PUT",
+            &format!("/api/entries/{entry}"),
+            &json!({"description":"Revised:"}),
+        )
+        .unwrap();
+        complete(&mut con, clip, "Revisé el chart.").unwrap();
+        assert_eq!(
+            state(&con).unwrap().entries[0].description,
+            "Revised: Revisé el chart."
+        );
+        assert!(jobs(&con).unwrap().is_empty());
+    }
+
+    #[test]
+    fn timer_keeps_completed_draft_until_valid_save_and_ignores_superseded_clip() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut con = open(&scratch.path().join("clockify.sqlite3")).unwrap();
+        let timer = mutate(&mut con, "POST", "/api/timer/start", &json!({})).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        mutate(
+            &mut con,
+            "POST",
+            "/api/timer/prepare-stop",
+            &json!({"id":timer}),
+        )
+        .unwrap();
+        let scope = scope(Some(timer));
+        let old_clip = add_clip(&con, &scope);
+        discard(&con, &scope).unwrap();
+        let clip = add_clip(&con, &scope);
+        complete(&mut con, old_clip, "Superseded description").unwrap();
+        complete(&mut con, clip, "Actualicé los apuntes.").unwrap();
+
+        let pending = state(&con).unwrap();
+        assert_eq!(pending.voice_jobs[0].status, VoiceStatus::Ready);
+        assert!(pending.entries[0].description.is_empty());
+        let invalid = json!({"id":timer, "voice_id":clip});
+        assert!(mutate(&mut con, "POST", "/api/timer/stop", &invalid).is_err());
+        let valid = json!({"id":timer, "voice_id":clip, "project_id":pending.projects[0].id});
+        mutate(&mut con, "POST", "/api/timer/stop", &valid).unwrap();
+        let saved = state(&con).unwrap();
+        assert_eq!(saved.entries[0].description, "Actualicé los apuntes.");
+        assert_eq!(
+            saved.entries[0].end_utc,
+            pending.entries[0].pending_stop_utc
+        );
+        assert!(saved.voice_jobs.is_empty());
+    }
+}

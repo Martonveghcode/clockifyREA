@@ -1,0 +1,315 @@
+use super::{
+    api, class, disabled, el, esc, refresh, spawn_local, task, text, HtmlButtonElement, JsCast, UI,
+};
+use clockify_model::{VoiceJob, VoiceStatus};
+use gloo_timers::future::TimeoutFuture;
+use serde_json::{json, Value};
+use std::cell::RefCell;
+
+#[derive(Clone, Copy)]
+pub(super) enum Form {
+    Entry,
+    Finish,
+}
+
+#[derive(Default)]
+struct Capture {
+    busy: bool,
+    recording: bool,
+    generation: u64,
+    error: String,
+}
+
+thread_local! {
+    static CAPTURE: RefCell<[Capture; 2]> = RefCell::default();
+}
+
+impl Form {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Entry => "entry",
+            Self::Finish => "finish",
+        }
+    }
+
+    fn timer(self) -> Option<i64> {
+        match self {
+            Self::Entry => None,
+            Self::Finish => UI.with_borrow(|u| u.finish),
+        }
+    }
+
+    fn available(self) -> bool {
+        UI.with_borrow(|u| {
+            u.state.voice_supported
+                && match self {
+                    Self::Entry => u.entry.is_none(),
+                    Self::Finish => u.finish.is_some(),
+                }
+        })
+    }
+
+    fn scope(self) -> String {
+        self.timer()
+            .map_or_else(|| "manual".into(), |id| format!("timer:{id}"))
+    }
+
+    fn id(self, name: &str) -> String {
+        format!("{}-{name}", self.prefix())
+    }
+}
+
+fn render_form(form: Form) {
+    let available = form.available();
+    let scope = form.scope();
+    let job = UI.with_borrow(|u| {
+        u.state
+            .voice_jobs
+            .iter()
+            .find(|job| job.scope.as_deref() == Some(&scope))
+            .cloned()
+    });
+    let mic = el(&form.id("mic"));
+    let retry = el(&form.id("voice-retry"));
+    let status = el(&form.id("voice-status"));
+    let discard = el(&form.id("voice-discard"));
+    let saving = el(&form.id("save"))
+        .unchecked_ref::<HtmlButtonElement>()
+        .disabled();
+    class(&mic, "hidden", !available);
+    CAPTURE.with_borrow(|captures| {
+        let capture = &captures[form as usize];
+        let recording = capture.recording;
+        let label = if recording {
+            "Stop recording"
+        } else if job.is_some() {
+            "Replace voice recording"
+        } else {
+            "Record description"
+        };
+        let _ = mic.set_attribute("title", label);
+        let _ = mic.set_attribute("aria-label", label);
+        let _ = mic.set_attribute("aria-pressed", if recording { "true" } else { "false" });
+        disabled(&form.id("mic"), capture.busy || saving);
+        class(&discard, "hidden", !available || job.is_none() || recording);
+        disabled(&form.id("voice-discard"), capture.busy || saving);
+        disabled(&form.id("voice-retry"), saving);
+        class(
+            &retry,
+            "hidden",
+            !available || recording || job.as_ref().is_none_or(|j| j.error.is_none()),
+        );
+        let caption = if !available {
+            ""
+        } else if recording {
+            "Recording…"
+        } else if !capture.error.is_empty() {
+            &capture.error
+        } else if let Some(job) = &job {
+            match job.status {
+                VoiceStatus::Pending => "Transcribing…",
+                VoiceStatus::Ready => "Voice description ready",
+                VoiceStatus::Failed => "Transcription failed",
+            }
+        } else {
+            ""
+        };
+        text(&form.id("voice-status"), caption);
+    });
+    if let Some(job) = job {
+        let _ = retry.set_attribute("data-id", &job.id.to_string());
+        let _ = status.set_attribute("title", job.error.as_deref().unwrap_or_default());
+    } else {
+        let _ = retry.remove_attribute("data-id");
+        let _ = status.remove_attribute("title");
+    }
+}
+
+pub(super) fn render() {
+    render_form(Form::Entry);
+    render_form(Form::Finish);
+}
+
+pub(super) fn set_saving(form: Form, saving: bool) {
+    disabled(&form.id("save"), saving);
+    render_form(form);
+}
+
+fn current(form: Form, token: u64) -> bool {
+    CAPTURE.with_borrow(|c| c[form as usize].generation == token)
+}
+
+fn update(form: Form, data: &Value) -> Result<Option<i64>, String> {
+    let scope = form.scope();
+    let job: Option<VoiceJob> =
+        serde_json::from_value(data["job"].clone()).map_err(|e| e.to_string())?;
+    let id = job.as_ref().map(|job| job.id);
+    UI.with_borrow_mut(|u| {
+        u.state
+            .voice_jobs
+            .retain(|job| job.scope.as_deref() != Some(&scope));
+        u.state.voice_jobs.extend(job);
+        u.state.voice_jobs.sort_by_key(|job| job.id);
+    });
+    CAPTURE.with_borrow_mut(|c| c[form as usize].recording = data["recording"] == true);
+    render_form(form);
+    Ok(id)
+}
+
+pub(super) fn prepare(form: Form) {
+    let token = CAPTURE.with_borrow_mut(|c| {
+        let capture = &mut c[form as usize];
+        capture.generation += 1;
+        capture.recording = false;
+        capture.busy = false;
+        capture.error.clear();
+        capture.generation
+    });
+    render_form(form);
+    if form.available() {
+        let timer = form.timer();
+        spawn_local(async move {
+            if let Ok(data) = api("/api/voice/prepare", "POST", Some(json!({"timer": timer}))).await
+            {
+                if current(form, token) {
+                    let _ = update(form, &data);
+                    stop_at_limit(form, token, &data).await;
+                }
+            }
+        });
+    }
+}
+
+fn perform(form: Form, action: &'static str) {
+    if !form.available() {
+        return;
+    }
+    let Some(token) = CAPTURE.with_borrow_mut(|c| {
+        let capture = &mut c[form as usize];
+        if capture.busy {
+            return None;
+        }
+        capture.busy = true;
+        capture.error.clear();
+        capture.generation += 1;
+        Some(capture.generation)
+    }) else {
+        return;
+    };
+    let timer = form.timer();
+    render_form(form);
+    spawn_local(async move {
+        let result = api(
+            &format!("/api/voice/{action}"),
+            "POST",
+            Some(json!({"timer": timer})),
+        )
+        .await;
+        if !current(form, token) {
+            return;
+        }
+        CAPTURE.with_borrow_mut(|c| c[form as usize].busy = false);
+        match result {
+            Ok(data) => {
+                let _ = update(form, &data);
+                stop_at_limit(form, token, &data).await;
+            }
+            Err(error) => {
+                CAPTURE.with_borrow_mut(|c| {
+                    let capture = &mut c[form as usize];
+                    capture.recording = false;
+                    capture.error = error;
+                });
+                render_form(form);
+            }
+        }
+    });
+}
+
+async fn stop_at_limit(form: Form, token: u64, data: &Value) {
+    if data["recording"] == true {
+        TimeoutFuture::new(10_000).await;
+        if current(form, token) {
+            perform(form, "stop");
+        }
+    }
+}
+
+pub(super) fn toggle(form: Form) {
+    let recording = CAPTURE.with_borrow(|c| c[form as usize].recording);
+    perform(form, if recording { "stop" } else { "start" });
+}
+
+pub(super) fn discard(form: Form) {
+    perform(form, "discard");
+}
+
+async fn wait_for_capture(form: Form) -> bool {
+    if !form.available() {
+        return false;
+    }
+    while CAPTURE.with_borrow(|c| c[form as usize].busy) {
+        TimeoutFuture::new(15).await;
+    }
+    true
+}
+
+pub(super) async fn cancel_entry() -> Result<(), String> {
+    if wait_for_capture(Form::Entry).await {
+        let data = api("/api/voice/discard", "POST", Some(json!({}))).await?;
+        update(Form::Entry, &data)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn clip_for_save(form: Form) -> Result<Option<i64>, String> {
+    if !wait_for_capture(form).await {
+        return Ok(None);
+    }
+    let timer = form.timer();
+    let data = api("/api/voice/stop", "POST", Some(json!({"timer": timer}))).await?;
+    update(form, &data)
+}
+
+pub(super) fn retry(id: i64) {
+    task(async move {
+        api("/api/voice/retry", "POST", Some(json!({"id": id}))).await?;
+        poll().await
+    });
+}
+
+pub(super) fn entry_status(job: &VoiceJob) -> String {
+    if let Some(error) = &job.error {
+        format!(
+            "<span class=\"entry-voice-status\" title=\"{}\">Transcription failed <button type=\"button\" class=\"voice-retry\" data-action=\"retry-voice\" data-id=\"{}\">Retry</button></span>",
+            esc(error), job.id
+        )
+    } else {
+        "<span class=\"entry-voice-status\">Transcribing…</span>".to_owned()
+    }
+}
+
+async fn poll() -> Result<(), String> {
+    let jobs: Vec<VoiceJob> = serde_json::from_value(api("/api/voice/jobs", "GET", None).await?)
+        .map_err(|e| e.to_string())?;
+    if UI.with_borrow(|u| u.state.voice_jobs != jobs) {
+        if UI.with_borrow(|u| u.manual_entry_window) {
+            UI.with_borrow_mut(|u| u.state.voice_jobs = jobs);
+            render_form(Form::Entry);
+        } else {
+            refresh().await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn watch() {
+    if UI.with_borrow(|u| u.state.voice_supported) {
+        spawn_local(async {
+            loop {
+                TimeoutFuture::new(850).await;
+                let _ = poll().await;
+            }
+        });
+    }
+}

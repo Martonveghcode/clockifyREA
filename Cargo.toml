@@ -42,6 +42,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+cpal = "0.16"
 
 [build-dependencies]
 winresource = "0.1"

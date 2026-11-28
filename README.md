@@ -10,6 +10,14 @@ The executable installs to `Projects\clockifyREA\clockifyREA.exe` under the Wind
 
 The supplied transparent red R logo is embedded in the executable for Windows and the taskbar. Shortcuts use `clockifyREA-<version>.ico` alongside the executable so Windows refreshes the icon when it changes. The original PNG and the Windows icon are kept in `assets/`.
 
+## Voice descriptions
+
+Use the microphone beside **Description** in **Add time manually** or **Save time**. Click once to record from the Windows default input and again to stop. Clips stop automatically after 10 seconds. Save the activity as soon as you are ready. The transcript fills in the description when ready and appends to any text you typed.
+
+Recordings are queued locally as soon as they stop. Closing the window to the system tray allows transcription to continue. A recorded draft is available the next time you open the form. Choosing **Cancel** on a manual entry discards its draft. A full quit leaves unfinished recordings in the local queue for the next launch. Use **Retry** next to a failed transcription to try again.
+
+Voice descriptions use the installed FFmpeg Whisper filter and the school recording assistant's multilingual `ggml-medium.bin` model with automatic language detection. The model is discovered under `Desktop\misc\audio transcription\models`, including on the redirected desktop. Set `CLOCKIFY_WHISPER_MODEL` to a different local multilingual GGML model, `CLOCKIFY_FFMPEG` to a specific FFmpeg executable, or `CLOCKIFY_WHISPER_CPU=1` to use CPU inference. Audio is removed from the queue after successful transcription.
+
 ## Compact and expanded views
 
 Every manual or startup launch opens a 400 by 620 pixel window near the lower-left corner of the rightmost portrait display, with a 6 pixel left margin and 16 pixel bottom margin above the taskbar. If there is no portrait display, it uses the primary display. Dimensions are clamped to the available work area, and coordinates handle mixed display scaling and negative monitor origins.

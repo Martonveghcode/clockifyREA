@@ -1,6 +1,7 @@
 use crate::{
     auto_tracking, database,
     desktop::{self, Bridge},
+    voice,
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -26,12 +27,18 @@ pub struct RunningServer {
     listener: Arc<Server>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    voice_worker: Option<thread::JoinHandle<()>>,
 }
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.listener.unblock();
         if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+        #[cfg(windows)]
+        if let Some(w) = self.voice_worker.take() {
             let _ = w.join();
         }
     }
@@ -90,6 +97,10 @@ pub fn start(
         lock
     };
     let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let microphone = voice::microphone::Microphone::open(db)?;
+    #[cfg(windows)]
+    let voice_worker = Some(voice::worker::start(db.to_owned(), stop.clone())?);
     let stopping = stop.clone();
     let worker = thread::spawn(move || {
         #[cfg(windows)]
@@ -136,6 +147,7 @@ pub fn start(
                     let data = match path.as_str() {
                         "/api/state" => serde_json::to_value(database::state(&con)?)?,
                         "/api/auto-tracking/active" => json!(auto_tracking::active_entry(&con)?),
+                        "/api/voice/jobs" => json!(voice::jobs(&con)?),
                         "/api/health" => {
                             json!({"ok":true,"app":"clockifyREA","version":env!("CARGO_PKG_VERSION")})
                         }
@@ -212,6 +224,15 @@ pub fn start(
                     } else {
                         bail!("Open the desktop app to use this control")
                     }
+                } else if method == "POST" && path.starts_with("/api/voice/") {
+                    #[cfg(windows)]
+                    {
+                        voice::request(&con, &microphone, &path, &payload)?
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        bail!("Voice recording is available on Windows");
+                    }
                 } else {
                     database::mutate(&mut con, &method, &path, &payload)?
                 };
@@ -252,5 +273,7 @@ pub fn start(
         listener,
         stop,
         worker: Some(worker),
+        #[cfg(windows)]
+        voice_worker,
     })
 }

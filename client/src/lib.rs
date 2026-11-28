@@ -14,12 +14,14 @@ use web_sys::{
 };
 
 mod auto_tracking;
+mod voice;
 
 #[derive(Default)]
 struct Ui {
     state: State,
     page: String,
     entry: Option<i64>,
+    entry_description: String,
     finish: Option<i64>,
     project: Option<i64>,
     auto_group: Option<i64>,
@@ -267,6 +269,16 @@ async fn refresh() -> Result<(), String> {
                 );
             }
         }
+        if let Some(entry) = state.entries.iter().find(|entry| Some(entry.id) == u.entry) {
+            if el("entry-dialog")
+                .unchecked_ref::<HtmlDialogElement>()
+                .open()
+                && val("entry-description") == u.entry_description
+            {
+                set_val("entry-description", &entry.description);
+                u.entry_description.clone_from(&entry.description);
+            }
+        }
         u.state = state;
     });
     render();
@@ -393,6 +405,11 @@ fn render_entries(s: &State) {
         }
     }
     let mut out = String::new();
+    let voice_jobs: BTreeMap<_, _> = s
+        .voice_jobs
+        .iter()
+        .filter_map(|job| job.entry_id.map(|id| (id, job)))
+        .collect();
     for (day, rows) in groups {
         out += &format!(
             "<div class=\"date-row\"><span>{}</span><span>{}</span></div>",
@@ -410,7 +427,16 @@ fn render_entries(s: &State) {
                     )
                 })
                 .unwrap_or_else(|| "<span class=\"muted\">No project</span>".into());
-            out+=&format!("<div class=\"entry-row\"><div class=\"entry-description {}\" title=\"{}\">{}</div><div class=\"project-chip\">{chip}</div><div class=\"entry-time\">{} – {}</div><div class=\"entry-duration\" {}>{}</div><div class=\"entry-actions\"><button class=\"icon-button\" data-action=\"continue\" data-id=\"{}\" title=\"Continue\">▶</button><button class=\"icon-button\" data-action=\"edit-entry\" data-id=\"{}\" title=\"Edit\">⋯</button></div></div>",if e.description.is_empty(){"muted"}else{""},esc(&e.description),esc(if e.description.is_empty(){"No description"}else{&e.description}),time(&e.start_utc),e.end_utc.as_deref().map(time).unwrap_or_else(||"Now".into()),if e.end_utc.is_none(){format!("data-running-id=\"{}\"",e.id)}else{String::new()},hms(seconds(e)),e.id,e.id);
+            let voice_status = voice_jobs
+                .get(&e.id)
+                .map(|job| voice::entry_status(job))
+                .unwrap_or_default();
+            let description = if e.description.is_empty() && voice_status.is_empty() {
+                "No description"
+            } else {
+                &e.description
+            };
+            out+=&format!("<div class=\"entry-row\"><div class=\"entry-description {}\" title=\"{}\">{}{voice_status}</div><div class=\"project-chip\">{chip}</div><div class=\"entry-time\">{} – {}</div><div class=\"entry-duration\" {}>{}</div><div class=\"entry-actions\"><button class=\"icon-button\" data-action=\"continue\" data-id=\"{}\" title=\"Continue\">▶</button><button class=\"icon-button\" data-action=\"edit-entry\" data-id=\"{}\" title=\"Edit\">⋯</button></div></div>",if e.description.is_empty(){"muted"}else{""},esc(&e.description),esc(description),time(&e.start_utc),e.end_utc.as_deref().map(time).unwrap_or_else(||"Now".into()),if e.end_utc.is_none(){format!("data-running-id=\"{}\"",e.id)}else{String::new()},hms(seconds(e)),e.id,e.id);
         }
     }
     html("entries", &out);
@@ -532,6 +558,7 @@ fn render() {
         auto_tracking::render(&u.state);
     });
     update_timer();
+    voice::render();
 }
 
 fn navigate(page: &str) {
@@ -549,7 +576,11 @@ fn navigate(page: &str) {
     }
 }
 fn open_entry(entry: Option<Entry>) {
-    UI.with_borrow_mut(|u| u.entry = entry.as_ref().map(|e| e.id));
+    let description = entry.as_ref().map(|e| e.description.as_str()).unwrap_or("");
+    UI.with_borrow_mut(|u| {
+        u.entry = entry.as_ref().map(|e| e.id);
+        u.entry_description = description.to_owned();
+    });
     text(
         "entry-dialog-title",
         if entry.is_some() {
@@ -558,10 +589,7 @@ fn open_entry(entry: Option<Entry>) {
             "Add time manually"
         },
     );
-    set_val(
-        "entry-description",
-        entry.as_ref().map(|e| e.description.as_str()).unwrap_or(""),
-    );
+    set_val("entry-description", description);
     let id = entry.as_ref().and_then(|e| e.project_id);
     UI.with_borrow(|u| set_project_options("entry-project", &u.state, id, "No project", false));
     let now = Date::new_0();
@@ -594,12 +622,36 @@ fn open_entry(entry: Option<Entry>) {
     text("entry-error", "");
     dialog("entry-dialog", true);
     keep_entry_dialog_on_screen();
+    voice::prepare(voice::Form::Entry);
 }
 
 async fn close_manual_entry_window() -> Result<(), String> {
     api("/api/window/manual-entry/close", "POST", Some(json!({})))
         .await
         .map(|_| ())
+}
+
+fn cancel_entry_form() {
+    if el("entry-save")
+        .unchecked_ref::<HtmlButtonElement>()
+        .disabled()
+    {
+        return;
+    }
+    spawn_local(async {
+        let result = async {
+            voice::cancel_entry().await?;
+            if UI.with_borrow(|u| u.manual_entry_window) {
+                return close_manual_entry_window().await;
+            }
+            dialog("entry-dialog", false);
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            text("entry-error", &error);
+        }
+    });
 }
 
 async fn save_entry_form() -> Result<(), String> {
@@ -615,12 +667,18 @@ async fn save_entry_form() -> Result<(), String> {
     {
         return Err("Choose valid start and end times".to_owned());
     }
-    let payload = json!({
-        "description":val("entry-description"),
+    let description = val("entry-description");
+    let mut payload = json!({
         "project_id":pid("entry-project"),
         "start":String::from(start.to_iso_string()),
         "end":end.map(|d| String::from(d.to_iso_string()))
     });
+    if editing.is_none() || UI.with_borrow(|u| u.entry_description != description) {
+        payload["description"] = json!(description);
+    }
+    if let Some(id) = voice::clip_for_save(voice::Form::Entry).await? {
+        payload["voice_id"] = json!(id);
+    }
     if UI.with_borrow(|u| u.manual_entry_window) {
         api("/api/entries", "POST", Some(payload)).await?;
         if let Err(error) = close_manual_entry_window().await {
@@ -662,12 +720,12 @@ fn submit_entry_form() {
     {
         return;
     }
-    disabled("entry-save", true);
+    voice::set_saving(voice::Form::Entry, true);
     text("entry-error", "");
     spawn_local(async {
         if let Err(error) = save_entry_form().await {
             text("entry-error", &error);
-            disabled("entry-save", false);
+            voice::set_saving(voice::Form::Entry, false);
         }
     });
 }
@@ -929,6 +987,12 @@ fn open_finish_timer() {
         );
         dialog("finish-dialog", true);
     });
+    if el("finish-dialog")
+        .unchecked_ref::<HtmlDialogElement>()
+        .open()
+    {
+        voice::prepare(voice::Form::Finish);
+    }
 }
 
 fn timer_clicked() {
@@ -971,20 +1035,30 @@ fn timer_clicked() {
 }
 
 fn submit_finished_timer() {
+    if el("finish-save")
+        .unchecked_ref::<HtmlButtonElement>()
+        .disabled()
+    {
+        return;
+    }
     let id = UI.with_borrow(|u| u.finish);
     let description = val("finish-description");
     let project_id = pid("finish-project");
-    disabled("finish-save", true);
+    voice::set_saving(voice::Form::Finish, true);
     task(async move {
-        let result = api(
-            "/api/timer/stop",
-            "POST",
-            Some(json!({
-                "id":id, "description":description, "project_id":project_id
-            })),
-        )
+        let result = async {
+            let voice_id = voice::clip_for_save(voice::Form::Finish).await?;
+            api(
+                "/api/timer/stop",
+                "POST",
+                Some(json!({
+                    "id":id, "description":description, "project_id":project_id, "voice_id":voice_id
+                })),
+            )
+            .await
+        }
         .await;
-        disabled("finish-save", false);
+        voice::set_saving(voice::Form::Finish, false);
         if let Err(error) = result {
             text("finish-error", &error);
             return Ok(());
@@ -1009,8 +1083,8 @@ fn click(event: Event) {
     }
     if button.class_list().contains("close-dialog") {
         if let Ok(Some(d)) = button.closest("dialog") {
-            if UI.with_borrow(|u| u.manual_entry_window) {
-                task(close_manual_entry_window());
+            if d.id() == "entry-dialog" {
+                cancel_entry_form();
             } else {
                 d.unchecked_ref::<HtmlDialogElement>().close();
             }
@@ -1020,6 +1094,10 @@ fn click(event: Event) {
     let id = button.id();
     match id.as_str() {
         "timer-button" => timer_clicked(),
+        "entry-mic" => voice::toggle(voice::Form::Entry),
+        "finish-mic" => voice::toggle(voice::Form::Finish),
+        "entry-voice-discard" => voice::discard(voice::Form::Entry),
+        "finish-voice-discard" => voice::discard(voice::Form::Finish),
         "manual-button" | "compact-manual" if UI.with_borrow(|u| u.desktop) => task(async {
             api("/api/window/manual-entry/open", "POST", Some(json!({})))
                 .await
@@ -1079,7 +1157,11 @@ fn click(event: Event) {
                 let id = button
                     .get_attribute("data-id")
                     .and_then(|s| s.parse::<i64>().ok());
-                if action == "edit-auto-group" {
+                if action == "retry-voice" {
+                    if let Some(id) = id {
+                        voice::retry(id);
+                    }
+                } else if action == "edit-auto-group" {
                     auto_tracking::open_group(id);
                 } else if action == "edit-project" {
                     open_project(UI.with_borrow(|u| {
@@ -1288,20 +1370,21 @@ fn pointer(event: Event) {
 pub fn start() {
     listen(doc().as_ref(), "click", click);
     listen(doc().as_ref(), "submit", submit);
+    listen(el("entry-dialog").as_ref(), "cancel", |event| {
+        event.prevent_default();
+        cancel_entry_form();
+    });
     // Wry provides window.ipc only in the native WebView.
     let desktop = js_sys::Reflect::has(win().as_ref(), &JsValue::from_str("ipc")).unwrap_or(false);
     if desktop && win().location().search().as_deref() == Ok("?manual-entry") {
         UI.with_borrow_mut(|u| u.manual_entry_window = true);
         class(doc().body().unwrap().as_ref(), "manual-entry-window", true);
-        listen(el("entry-dialog").as_ref(), "cancel", |event| {
-            event.prevent_default();
-            task(close_manual_entry_window());
-        });
         task(async {
             let data = api("/api/state", "GET", None).await?;
             let state = serde_json::from_value(data).map_err(|e| e.to_string())?;
             UI.with_borrow_mut(|u| u.state = state);
             open_entry(None);
+            voice::watch();
             Ok(())
         });
         return;
@@ -1370,6 +1453,7 @@ pub fn start() {
     task(async {
         refresh().await?;
         open_finish_timer();
+        voice::watch();
         if UI.with_borrow(|u| u.state.auto_tracking_supported) {
             auto_tracking::watch();
         }

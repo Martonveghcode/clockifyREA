@@ -36,6 +36,27 @@ pub struct State {
     pub active_auto_entry: Option<i64>,
     #[serde(default)]
     pub auto_tracking_supported: bool,
+    #[serde(default)]
+    pub voice_supported: bool,
+    #[serde(default)]
+    pub voice_jobs: Vec<VoiceJob>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct VoiceJob {
+    pub id: i64,
+    pub scope: Option<String>,
+    pub entry_id: Option<i64>,
+    pub status: VoiceStatus,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceStatus {
+    Pending,
+    Ready,
+    Failed,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

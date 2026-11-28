@@ -1,4 +1,4 @@
-use crate::auto_tracking;
+use crate::{auto_tracking, voice};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use clockify_model::{Entry, Project, State};
@@ -45,7 +45,12 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS auto_tracking_session (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
-            group_id INTEGER NOT NULL, last_seen_utc TEXT NOT NULL);",
+            group_id INTEGER NOT NULL, last_seen_utc TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS voice_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope TEXT UNIQUE, entry_id INTEGER UNIQUE REFERENCES entries(id) ON DELETE CASCADE,
+            audio BLOB, transcript TEXT, error TEXT,
+            CHECK ((scope IS NULL) != (entry_id IS NULL)));",
     )?;
     {
         let tx =
@@ -84,6 +89,8 @@ pub fn open(path: &Path) -> Result<Connection> {
 }
 
 pub fn state(con: &Connection) -> Result<State> {
+    // Read queue state before descriptions so a concurrent completion triggers another refresh.
+    let voice_jobs = voice::jobs(con)?;
     let projects = con.prepare("SELECT id,name,color,archived,billable,client FROM projects ORDER BY archived,name COLLATE NOCASE")?
         .query_map([], |r| Ok(Project { id:r.get(0)?, name:r.get(1)?, color:r.get(2)?, archived:r.get(3)?, billable:r.get(4)?, client:r.get(5)? }))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -98,6 +105,8 @@ pub fn state(con: &Connection) -> Result<State> {
         auto_tracking_groups: auto_tracking::groups(con)?,
         active_auto_entry: auto_tracking::active_entry(con)?,
         auto_tracking_supported: cfg!(windows),
+        voice_supported: cfg!(windows),
+        voice_jobs,
     })
 }
 
@@ -201,6 +210,8 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
                     "UPDATE entries SET end_utc=?,pending_stop_utc=NULL,description=?,project_id=? WHERE id=?",
                     params![end, desc, pid, active.id],
                 )?;
+                voice::attach(&tx, p, &voice::scope(Some(active.id)), active.id)?;
+                voice::discard(&tx, &voice::scope(Some(active.id)))?;
             }
             json!({"ok":true})
         }
@@ -211,7 +222,9 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
                 bail!("End must be after start");
             }
             tx.execute("INSERT INTO entries(description,project_id,start_utc,end_utc,billable,created_utc) VALUES(?,?,?,?,?,?)", params![description(p)?,project_id(&tx,&p["project_id"])?,start,end,flag(&p["billable"]),now()])?;
-            json!({"id":tx.last_insert_rowid()})
+            let id = tx.last_insert_rowid();
+            voice::attach(&tx, p, &voice::scope(None), id)?;
+            json!({"id":id})
         }
         ("POST", "/api/auto-tracking/stop") => {
             let id = p["id"].as_i64().context("Invalid timer")?;
@@ -262,6 +275,7 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
             }
             let old=tx.query_row("SELECT description,project_id,start_utc,end_utc,billable,pending_stop_utc FROM entries WHERE id=?",[id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?))).optional()?.context("Entry not found")?;
             if method == "DELETE" {
+                voice::discard(&tx, &voice::scope(Some(id)))?;
                 tx.execute("DELETE FROM entries WHERE id=?", [id])?;
             } else {
                 if old.5.is_some() {
