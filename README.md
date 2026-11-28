@@ -12,9 +12,9 @@ The supplied transparent red R logo is embedded in the executable for Windows an
 
 ## Voice descriptions
 
-Use the microphone beside **Description** in **Add time manually** or **Save time**. Click once to record from the Windows default input and again to stop. Clips stop automatically after 10 seconds. Save the activity as soon as you are ready. The transcript fills in the description when ready and appends to any text you typed.
+**Add time manually** and **Save time** start recording from the Windows default microphone as soon as the form opens. Click **Save** to stop recording and queue the transcript. Use the microphone button to stop early, or clear **Record automatically** in either form to control recording manually in both forms. Manually started clips stop after 10 seconds. The transcript fills in the description when ready and appends to any text you typed.
 
-Recordings are queued locally as soon as they stop. Closing the window to the system tray allows transcription to continue. A recorded draft is available the next time you open the form. Choosing **Cancel** on a manual entry discards its draft. A full quit leaves unfinished recordings in the local queue for the next launch. Use **Retry** next to a failed transcription to try again.
+Recordings are queued locally as soon as they stop. Closing the window to the system tray stops the microphone and allows transcription to continue. If a form already has a recorded draft, opening it again keeps that draft until you save, remove, or replace it. Choosing **Cancel** on a manual entry discards its draft. A full quit leaves unfinished recordings in the local queue for the next launch. Use **Retry** next to a failed transcription to try again.
 
 Voice descriptions use the installed FFmpeg Whisper filter and the school recording assistant's multilingual `ggml-medium.bin` model with automatic language detection. The model is discovered under `Desktop\misc\audio transcription\models`, including on the redirected desktop. Set `CLOCKIFY_WHISPER_MODEL` to a different local multilingual GGML model, `CLOCKIFY_FFMPEG` to a specific FFmpeg executable, or `CLOCKIFY_WHISPER_CPU=1` to use CPU inference. Audio is removed from the queue after successful transcription.
 

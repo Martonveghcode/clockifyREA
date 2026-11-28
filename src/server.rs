@@ -29,7 +29,19 @@ pub struct RunningServer {
     worker: Option<thread::JoinHandle<()>>,
     #[cfg(windows)]
     voice_worker: Option<thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    microphone: Option<Arc<voice::microphone::Microphone>>,
 }
+
+#[cfg(windows)]
+impl RunningServer {
+    pub(crate) fn finish_voice(&self, scope: Option<&str>) {
+        if let Some(microphone) = &self.microphone {
+            microphone.finish(scope);
+        }
+    }
+}
+
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -37,6 +49,8 @@ impl Drop for RunningServer {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
+        #[cfg(windows)]
+        drop(self.microphone.take());
         #[cfg(windows)]
         if let Some(w) = self.voice_worker.take() {
             let _ = w.join();
@@ -98,7 +112,9 @@ pub fn start(
     };
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
-    let microphone = voice::microphone::Microphone::open(db)?;
+    let microphone = Arc::new(voice::microphone::Microphone::open(db)?);
+    #[cfg(windows)]
+    let request_microphone = microphone.clone();
     #[cfg(windows)]
     let voice_worker = Some(voice::worker::start(db.to_owned(), stop.clone())?);
     let stopping = stop.clone();
@@ -227,7 +243,7 @@ pub fn start(
                 } else if method == "POST" && path.starts_with("/api/voice/") {
                     #[cfg(windows)]
                     {
-                        voice::request(&con, &microphone, &path, &payload)?
+                        voice::request(&con, &request_microphone, &path, &payload)?
                     }
                     #[cfg(not(windows))]
                     {
@@ -275,5 +291,7 @@ pub fn start(
         worker: Some(worker),
         #[cfg(windows)]
         voice_worker,
+        #[cfg(windows)]
+        microphone: Some(microphone),
     })
 }

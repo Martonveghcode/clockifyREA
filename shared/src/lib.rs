@@ -39,6 +39,8 @@ pub struct State {
     #[serde(default)]
     pub voice_supported: bool,
     #[serde(default)]
+    pub voice_auto_record: bool,
+    #[serde(default)]
     pub voice_jobs: Vec<VoiceJob>,
 }
 

@@ -995,6 +995,16 @@ fn open_finish_timer() {
     }
 }
 
+fn close_finish_form() {
+    if !el("finish-save")
+        .unchecked_ref::<HtmlButtonElement>()
+        .disabled()
+    {
+        voice::leave(voice::Form::Finish);
+        dialog("finish-dialog", false);
+    }
+}
+
 fn timer_clicked() {
     let (running, automatic) = UI.with_borrow(|u| {
         (
@@ -1085,6 +1095,8 @@ fn click(event: Event) {
         if let Ok(Some(d)) = button.closest("dialog") {
             if d.id() == "entry-dialog" {
                 cancel_entry_form();
+            } else if d.id() == "finish-dialog" {
+                close_finish_form();
             } else {
                 d.unchecked_ref::<HtmlDialogElement>().close();
             }
@@ -1370,9 +1382,14 @@ fn pointer(event: Event) {
 pub fn start() {
     listen(doc().as_ref(), "click", click);
     listen(doc().as_ref(), "submit", submit);
+    voice::bind();
     listen(el("entry-dialog").as_ref(), "cancel", |event| {
         event.prevent_default();
         cancel_entry_form();
+    });
+    listen(el("finish-dialog").as_ref(), "cancel", |event| {
+        event.prevent_default();
+        close_finish_form();
     });
     // Wry provides window.ipc only in the native WebView.
     let desktop = js_sys::Reflect::has(win().as_ref(), &JsValue::from_str("ipc")).unwrap_or(false);

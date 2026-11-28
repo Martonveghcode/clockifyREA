@@ -309,7 +309,11 @@ mod windows {
         window: &Window,
         view: &mut Option<wry::WebView>,
         editor: &mut Option<ManualEntryWindow>,
+        server: Option<&crate::server::RunningServer>,
     ) {
+        if let Some(server) = server {
+            server.finish_voice(None);
+        }
         window.set_visible(false);
         drop(editor.take());
         drop(view.take());
@@ -366,8 +370,11 @@ mod windows {
                     if window_id == window.id() && tray.as_ref().is_some_and(tray::Tray::ensure_icon) {
                         close_at = None;
                         animation = None;
-                        hide_window(&window, &mut webview, &mut manual_entry);
+                        hide_window(&window, &mut webview, &mut manual_entry, server.as_ref());
                     } else if manual_entry.as_ref().is_some_and(|editor| editor.window.id() == window_id) {
+                        if let Some(server) = &server {
+                            server.finish_voice(Some("manual"));
+                        }
                         close_manual_entry(&mut manual_entry, webview.as_ref());
                     }
                 }
@@ -444,7 +451,7 @@ mod windows {
                 Event::MainEventsCleared => {
                     if close_at.is_some_and(|time| std::time::Instant::now() >= time) {
                         close_at = None;
-                        hide_window(&window, &mut webview, &mut manual_entry);
+                        hide_window(&window, &mut webview, &mut manual_entry, server.as_ref());
                     }
                     if let Some((start, target, time)) = animation {
                         let t = (time.elapsed().as_secs_f64() / 0.288).min(1.0);

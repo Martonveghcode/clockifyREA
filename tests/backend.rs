@@ -36,6 +36,30 @@ fn db(path: &Path) -> rusqlite::Connection {
     database::open(path).unwrap()
 }
 
+#[cfg(windows)]
+#[test]
+fn automatic_voice_recording_defaults_on_and_persists_opt_out() {
+    let dir = scratch();
+    let path = dir.path().join("db.sqlite3");
+    let app = server::start(0, &path, None, dir.path().to_owned()).unwrap();
+    assert_eq!(
+        call(app.port, "GET", "/api/state", json!({}), "").1["voice_auto_record"],
+        true
+    );
+    let (status, settings) = call(
+        app.port,
+        "POST",
+        "/api/voice/auto-record",
+        json!({"enabled":false}),
+        "",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(settings["recording"], false);
+    assert_eq!(settings["auto_record"], false);
+    drop(app);
+    assert!(!database::state(&db(&path)).unwrap().voice_auto_record);
+}
+
 #[test]
 fn timer_lifecycle_is_atomic_and_validated() {
     let dir = scratch();

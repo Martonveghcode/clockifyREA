@@ -14,4 +14,4 @@ js-sys = "0.3.82"
 serde_json = "1"
 gloo-net = "0.6"
 gloo-timers = { version = "0.3", features = ["futures"] }
-web-sys = { version = "0.3.82", features = ["Window", "Document", "Element", "HtmlElement", "DomRect", "CssStyleDeclaration", "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement", "HtmlButtonElement", "HtmlDialogElement", "HtmlAnchorElement", "Node", "NodeList", "DomTokenList", "Event", "EventTarget", "MouseEvent", "PointerEvent", "Blob", "BlobPropertyBag", "Url", "Location", "console"] }
+web-sys = { version = "0.3.82", features = ["Window", "Document", "Element", "HtmlElement", "DomRect", "CssStyleDeclaration", "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement", "HtmlButtonElement", "HtmlDialogElement", "HtmlAnchorElement", "Node", "NodeList", "DomTokenList", "Event", "EventTarget", "MouseEvent", "PointerEvent", "Blob", "BlobPropertyBag", "Url", "Location", "Headers", "RequestInit", "console"] }

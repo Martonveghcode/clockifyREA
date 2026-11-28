@@ -1,5 +1,6 @@
 use super::{
-    api, class, disabled, el, esc, refresh, spawn_local, task, text, HtmlButtonElement, JsCast, UI,
+    api, checked, class, disabled, doc, el, esc, listen, refresh, set_checked, spawn_local, task,
+    text, win, Element, HtmlButtonElement, HtmlDialogElement, JsCast, JsValue, UI,
 };
 use clockify_model::{VoiceJob, VoiceStatus};
 use gloo_timers::future::TimeoutFuture;
@@ -16,6 +17,7 @@ pub(super) enum Form {
 struct Capture {
     busy: bool,
     recording: bool,
+    automatic: bool,
     generation: u64,
     error: String,
 }
@@ -57,6 +59,12 @@ impl Form {
     fn id(self, name: &str) -> String {
         format!("{}-{name}", self.prefix())
     }
+
+    fn is_open(self) -> bool {
+        el(&self.id("dialog"))
+            .unchecked_ref::<HtmlDialogElement>()
+            .open()
+    }
 }
 
 fn render_form(form: Form) {
@@ -77,6 +85,11 @@ fn render_form(form: Form) {
         .unchecked_ref::<HtmlButtonElement>()
         .disabled();
     class(&mic, "hidden", !available);
+    class(&el(&form.id("voice-setting")), "hidden", !available);
+    set_checked(
+        &form.id("voice-auto"),
+        UI.with_borrow(|u| u.state.voice_auto_record),
+    );
     CAPTURE.with_borrow(|captures| {
         let capture = &captures[form as usize];
         let recording = capture.recording;
@@ -94,6 +107,9 @@ fn render_form(form: Form) {
         class(&discard, "hidden", !available || job.is_none() || recording);
         disabled(&form.id("voice-discard"), capture.busy || saving);
         disabled(&form.id("voice-retry"), saving);
+        super::el(&form.id("voice-auto"))
+            .unchecked_ref::<super::HtmlInputElement>()
+            .set_disabled(capture.busy || saving);
         class(
             &retry,
             "hidden",
@@ -145,42 +161,37 @@ fn update(form: Form, data: &Value) -> Result<Option<i64>, String> {
         serde_json::from_value(data["job"].clone()).map_err(|e| e.to_string())?;
     let id = job.as_ref().map(|job| job.id);
     UI.with_borrow_mut(|u| {
+        if let Some(enabled) = data["auto_record"].as_bool() {
+            u.state.voice_auto_record = enabled;
+        }
         u.state
             .voice_jobs
             .retain(|job| job.scope.as_deref() != Some(&scope));
         u.state.voice_jobs.extend(job);
         u.state.voice_jobs.sort_by_key(|job| job.id);
     });
-    CAPTURE.with_borrow_mut(|c| c[form as usize].recording = data["recording"] == true);
+    CAPTURE.with_borrow_mut(|c| {
+        c[form as usize].recording = data["recording"] == true;
+        c[form as usize].automatic = data["automatic"] == true;
+    });
     render_form(form);
     Ok(id)
 }
 
 pub(super) fn prepare(form: Form) {
-    let token = CAPTURE.with_borrow_mut(|c| {
+    CAPTURE.with_borrow_mut(|c| {
         let capture = &mut c[form as usize];
         capture.generation += 1;
         capture.recording = false;
+        capture.automatic = false;
         capture.busy = false;
         capture.error.clear();
-        capture.generation
     });
     render_form(form);
-    if form.available() {
-        let timer = form.timer();
-        spawn_local(async move {
-            if let Ok(data) = api("/api/voice/prepare", "POST", Some(json!({"timer": timer}))).await
-            {
-                if current(form, token) {
-                    let _ = update(form, &data);
-                    stop_at_limit(form, token, &data).await;
-                }
-            }
-        });
-    }
+    perform(form, "open", None);
 }
 
-fn perform(form: Form, action: &'static str) {
+fn perform(form: Form, action: &'static str, enabled: Option<bool>) {
     if !form.available() {
         return;
     }
@@ -197,12 +208,15 @@ fn perform(form: Form, action: &'static str) {
         return;
     };
     let timer = form.timer();
+    if let Some(enabled) = enabled {
+        UI.with_borrow_mut(|u| u.state.voice_auto_record = enabled);
+    }
     render_form(form);
     spawn_local(async move {
         let result = api(
             &format!("/api/voice/{action}"),
             "POST",
-            Some(json!({"timer": timer})),
+            Some(json!({"timer": timer, "enabled": enabled})),
         )
         .await;
         if !current(form, token) {
@@ -227,21 +241,21 @@ fn perform(form: Form, action: &'static str) {
 }
 
 async fn stop_at_limit(form: Form, token: u64, data: &Value) {
-    if data["recording"] == true {
+    if data["recording"] == true && data["automatic"] != true {
         TimeoutFuture::new(10_000).await;
         if current(form, token) {
-            perform(form, "stop");
+            perform(form, "stop", None);
         }
     }
 }
 
 pub(super) fn toggle(form: Form) {
     let recording = CAPTURE.with_borrow(|c| c[form as usize].recording);
-    perform(form, if recording { "stop" } else { "start" });
+    perform(form, if recording { "stop" } else { "start" }, None);
 }
 
 pub(super) fn discard(form: Form) {
-    perform(form, "discard");
+    perform(form, "discard", None);
 }
 
 async fn wait_for_capture(form: Form) -> bool {
@@ -269,6 +283,82 @@ pub(super) async fn clip_for_save(form: Form) -> Result<Option<i64>, String> {
     let timer = form.timer();
     let data = api("/api/voice/stop", "POST", Some(json!({"timer": timer}))).await?;
     update(form, &data)
+}
+
+pub(super) fn leave(form: Form) {
+    let token = CAPTURE.with_borrow(|c| c[form as usize].generation);
+    task(async move {
+        if wait_for_capture(form).await && current(form, token) {
+            perform(form, "stop", None);
+        }
+        Ok(())
+    });
+}
+
+pub(super) fn bind() {
+    listen(doc().as_ref(), "change", |event| {
+        let id = event
+            .target()
+            .and_then(|target| target.dyn_into::<Element>().ok())
+            .map(|element| element.id())
+            .unwrap_or_default();
+        let form = match id.as_str() {
+            "entry-voice-auto" => Form::Entry,
+            "finish-voice-auto" => Form::Finish,
+            _ => return,
+        };
+        perform(form, "auto-record", Some(checked(&id)));
+    });
+    listen(win().as_ref(), "pagehide", |_| {
+        for form in [Form::Entry, Form::Finish] {
+            let active = CAPTURE.with_borrow(|c| {
+                let capture = &c[form as usize];
+                capture.recording || capture.busy
+            });
+            if active {
+                send_stop_on_unload(form);
+            }
+        }
+    });
+}
+
+fn send_stop_on_unload(form: Form) {
+    let Ok(headers) = web_sys::Headers::new() else {
+        return;
+    };
+    let _ = headers.set("Content-Type", "application/json");
+    let _ = headers.set("X-Clockify-Local", "1");
+    let request = web_sys::RequestInit::new();
+    request.set_method("POST");
+    request.set_headers(headers.as_ref());
+    request.set_body(&JsValue::from_str(
+        &json!({"timer": form.timer()}).to_string(),
+    ));
+    let _ = js_sys::Reflect::set(
+        request.as_ref(),
+        &JsValue::from_str("keepalive"),
+        &JsValue::TRUE,
+    );
+    let _ = win().fetch_with_str_and_init("/api/voice/stop", &request);
+}
+
+async fn keep_alive(form: Form) -> Result<(), String> {
+    let token = CAPTURE.with_borrow(|c| {
+        let capture = &c[form as usize];
+        (capture.recording && capture.automatic && !capture.busy).then_some(capture.generation)
+    });
+    if let Some(token) = token.filter(|_| form.is_open()) {
+        let data = api(
+            "/api/voice/alive",
+            "POST",
+            Some(json!({"timer": form.timer()})),
+        )
+        .await?;
+        if current(form, token) && data["recording"] != true {
+            update(form, &data)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn retry(id: i64) {
@@ -309,6 +399,14 @@ pub(super) fn watch() {
             loop {
                 TimeoutFuture::new(850).await;
                 let _ = poll().await;
+            }
+        });
+        spawn_local(async {
+            loop {
+                TimeoutFuture::new(5000).await;
+                for form in [Form::Entry, Form::Finish] {
+                    let _ = keep_alive(form).await;
+                }
             }
         });
     }

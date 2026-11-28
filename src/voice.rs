@@ -8,6 +8,17 @@ pub(crate) mod microphone;
 #[cfg(windows)]
 pub(crate) mod worker;
 
+pub(crate) fn auto_record(con: &Connection) -> Result<bool> {
+    Ok(con
+        .query_row(
+            "SELECT auto_record FROM voice_settings WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(true))
+}
+
 #[cfg(windows)]
 pub(crate) fn request(
     con: &Connection,
@@ -32,21 +43,49 @@ pub(crate) fn request(
         Some(payload["timer"].as_i64().context("Invalid timer")?)
     };
     let scope = scope(timer);
+    if path == "/api/voice/auto-record" {
+        let enabled = payload["enabled"]
+            .as_bool()
+            .context("Expected a recording preference")?;
+        con.execute(
+            "INSERT INTO voice_settings(id,auto_record) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET auto_record=excluded.auto_record",
+            [enabled],
+        )?;
+    }
+    let auto_record = auto_record(con)?;
     let action = match path {
         "/api/voice/prepare" => Action::Prepare,
+        "/api/voice/open" | "/api/voice/auto-record" if auto_record => {
+            validate_draft(con, &scope)?;
+            let has_draft = con.query_row(
+                "SELECT EXISTS(SELECT 1 FROM voice_jobs WHERE scope=?)",
+                [&scope],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if has_draft {
+                Action::Prepare
+            } else {
+                Action::Start { automatic: true }
+            }
+        }
+        "/api/voice/open" => Action::Prepare,
+        "/api/voice/auto-record" => Action::Stop,
+        "/api/voice/alive" => Action::KeepAlive,
         "/api/voice/start" => {
             validate_draft(con, &scope)?;
-            Action::Start
+            Action::Start { automatic: false }
         }
         "/api/voice/stop" => Action::Stop,
         "/api/voice/discard" => Action::Discard,
         _ => anyhow::bail!("Not found"),
     };
-    let recording = microphone.call(action, scope.clone())?;
+    let mode = microphone.call(action, &scope)?;
     let job = jobs(con)?
         .into_iter()
         .find(|job| job.scope.as_deref() == Some(&scope));
-    Ok(json!({"recording":recording,"job":job}))
+    Ok(
+        json!({"recording":mode.is_some(),"automatic":mode.unwrap_or(false),"auto_record":auto_record,"job":job}),
+    )
 }
 
 #[cfg(windows)]

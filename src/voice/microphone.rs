@@ -12,13 +12,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_DURATION: Duration = Duration::from_secs(10);
+const MANUAL_DURATION: Duration = Duration::from_secs(10);
+// A browser that disappears without closing its form cannot leave the input running.
+const AUTO_LEASE: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
     Prepare,
-    Start,
+    Start { automatic: bool },
     Stop,
+    KeepAlive,
     Discard,
 }
 
@@ -29,8 +32,14 @@ pub(crate) struct Microphone {
 
 struct Request {
     action: Action,
+    scope: Option<String>,
+    reply: Option<mpsc::SyncSender<Result<Option<bool>>>>,
+}
+
+struct Recording {
     scope: String,
-    reply: mpsc::SyncSender<Result<bool>>,
+    until: Instant,
+    automatic: bool,
 }
 
 impl Microphone {
@@ -41,10 +50,11 @@ impl Microphone {
             .name("voice-microphone".into())
             .spawn(move || {
                 let mut recorder = None;
-                let mut recording: Option<(String, Instant)> = None;
+                let mut recording: Option<Recording> = None;
                 loop {
-                    let request = if let Some((_, until)) = &recording {
-                        requests.recv_timeout(until.saturating_duration_since(Instant::now()))
+                    let request = if let Some(active) = &recording {
+                        requests
+                            .recv_timeout(active.until.saturating_duration_since(Instant::now()))
                     } else {
                         requests
                             .recv()
@@ -53,13 +63,17 @@ impl Microphone {
                     match request {
                         Ok(request) => {
                             let result = handle(&mut con, &mut recorder, &mut recording, &request);
-                            let _ = request.reply.send(result);
+                            if let Some(reply) = request.reply {
+                                let _ = reply.send(result);
+                            } else if let Err(error) = result {
+                                eprintln!("Could not save voice draft: {error:#}");
+                            }
                         }
                         Err(reason) => {
-                            if let (Some((scope, _)), Some(recorder)) =
+                            if let (Some(active), Some(recorder)) =
                                 (recording.take(), recorder.as_mut())
                             {
-                                if let Err(error) = save_clip(&mut con, recorder, &scope) {
+                                if let Err(error) = save_clip(&mut con, recorder, &active) {
                                     eprintln!("Could not save voice draft: {error:#}");
                                 }
                             }
@@ -76,14 +90,22 @@ impl Microphone {
         })
     }
 
-    pub(crate) fn call(&self, action: Action, scope: String) -> Result<bool> {
+    pub(crate) fn call(&self, action: Action, scope: &str) -> Result<Option<bool>> {
         let (reply, result) = mpsc::sync_channel(1);
         self.commands.send(Request {
             action,
-            scope,
-            reply,
+            scope: Some(scope.to_owned()),
+            reply: Some(reply),
         })?;
         result.recv_timeout(Duration::from_secs(3))?
+    }
+
+    pub(crate) fn finish(&self, scope: Option<&str>) {
+        let _ = self.commands.send(Request {
+            action: Action::Stop,
+            scope: scope.map(str::to_owned),
+            reply: None,
+        });
     }
 }
 
@@ -100,18 +122,21 @@ impl Drop for Microphone {
 fn handle(
     con: &mut Connection,
     recorder: &mut Option<Recorder>,
-    recording: &mut Option<(String, Instant)>,
+    recording: &mut Option<Recording>,
     request: &Request,
-) -> Result<bool> {
-    let scope = &request.scope;
-    let same = recording.as_ref().is_some_and(|(owner, _)| owner == scope);
+) -> Result<Option<bool>> {
+    let scope = request.scope.as_deref();
+    let idle = recording.is_none();
+    let same = recording
+        .as_mut()
+        .filter(|active| scope.is_none_or(|scope| active.scope == scope));
     match request.action {
-        Action::Prepare if recording.is_none() => {
+        Action::Prepare if idle => {
             // Open the Windows default input while the form appears. WASAPI stays paused.
             *recorder = Some(Recorder::open()?);
         }
-        Action::Start if !same => {
-            if recording.is_some() {
+        Action::Start { automatic } if same.is_none() => {
+            if !idle {
                 bail!("Finish the other voice recording first");
             }
             if recorder.is_none() {
@@ -121,28 +146,46 @@ fn handle(
                 *recorder = None;
                 return Err(error);
             }
-            *recording = Some((scope.clone(), Instant::now() + MAX_DURATION));
-            return Ok(true);
+            let duration = if automatic {
+                AUTO_LEASE
+            } else {
+                MANUAL_DURATION
+            };
+            *recording = Some(Recording {
+                scope: scope.context("Missing voice form")?.to_owned(),
+                until: Instant::now() + duration,
+                automatic,
+            });
+            return Ok(Some(automatic));
         }
-        Action::Stop if same => {
-            *recording = None;
-            save_clip(con, recorder.as_mut().unwrap(), scope)?;
+        Action::KeepAlive => {
+            if let Some(active) = same.filter(|active| active.automatic) {
+                active.until = Instant::now() + AUTO_LEASE;
+                return Ok(Some(true));
+            }
+        }
+        Action::Stop if same.is_some() => {
+            let active = recording.take().unwrap();
+            save_clip(con, recorder.as_mut().unwrap(), &active)?;
         }
         Action::Discard => {
-            if same {
+            if same.is_some() {
                 *recording = None;
                 // Dropping the stream stops the mic even if it was disconnected.
                 *recorder = None;
             }
-            super::discard(con, scope)?;
+            super::discard(con, scope.context("Missing voice form")?)?;
         }
-        _ => return Ok(same),
+        _ => return Ok(same.map(|active| active.automatic)),
     }
-    Ok(false)
+    Ok(None)
 }
 
-fn save_clip(con: &mut Connection, recorder: &mut Recorder, scope: &str) -> Result<()> {
-    let audio = recorder.stop()?;
+fn save_clip(con: &mut Connection, recorder: &mut Recorder, active: &Recording) -> Result<()> {
+    let Some(audio) = recorder.stop(active.automatic)? else {
+        return Ok(());
+    };
+    let scope = &active.scope;
     let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     super::validate_draft(&tx, scope)?;
     // Assign a new id so inference already underway cannot update a replacement clip.
@@ -195,24 +238,27 @@ impl Recorder {
             let mut capture = self.samples.lock().unwrap();
             capture.error = None;
             capture.samples = Some(Vec::with_capacity(
-                self.sample_rate as usize * MAX_DURATION.as_secs() as usize,
+                self.sample_rate as usize * MANUAL_DURATION.as_secs() as usize,
             ));
         }
         self.stream.play().context("Could not start the microphone")
     }
 
-    fn stop(&mut self) -> Result<Vec<u8>> {
+    fn stop(&mut self, automatic: bool) -> Result<Option<Vec<u8>>> {
         let pause = self.stream.pause();
         let mut capture = self.samples.lock().unwrap();
         let samples = capture.samples.take().unwrap_or_default();
         if samples.is_empty() {
+            if automatic {
+                return Ok(None);
+            }
             if let Some(error) = capture.error.take() {
                 bail!("{error}");
             }
             pause?;
             bail!("No audio was captured. Check the default microphone and try again.");
         }
-        Ok(wav(self.sample_rate, &samples))
+        Ok(Some(wav(self.sample_rate, &samples)))
     }
 }
 
@@ -229,13 +275,11 @@ where
     let audio = Arc::clone(capture);
     let errors = Arc::clone(capture);
     let channels = usize::from(config.channels);
-    let limit = config.sample_rate.0 as usize * MAX_DURATION.as_secs() as usize;
     device.build_input_stream(
         config,
         move |data: &[T], _| {
             if let Some(samples) = &mut audio.lock().unwrap().samples {
-                let remaining = limit - samples.len();
-                samples.extend(data.chunks_exact(channels).take(remaining).map(|frame| {
+                samples.extend(data.chunks_exact(channels).map(|frame| {
                     let mono =
                         frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32;
                     mono.clamp(-1.0, 1.0).to_sample::<i16>()

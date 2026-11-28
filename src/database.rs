@@ -50,7 +50,9 @@ pub fn open(path: &Path) -> Result<Connection> {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             scope TEXT UNIQUE, entry_id INTEGER UNIQUE REFERENCES entries(id) ON DELETE CASCADE,
             audio BLOB, transcript TEXT, error TEXT,
-            CHECK ((scope IS NULL) != (entry_id IS NULL)));",
+            CHECK ((scope IS NULL) != (entry_id IS NULL)));
+        CREATE TABLE IF NOT EXISTS voice_settings (
+            id INTEGER PRIMARY KEY CHECK (id = 1), auto_record INTEGER NOT NULL);",
     )?;
     {
         let tx =
@@ -106,6 +108,7 @@ pub fn state(con: &Connection) -> Result<State> {
         active_auto_entry: auto_tracking::active_entry(con)?,
         auto_tracking_supported: cfg!(windows),
         voice_supported: cfg!(windows),
+        voice_auto_record: voice::auto_record(con)?,
         voice_jobs,
     })
 }
