@@ -102,18 +102,6 @@ dialog .description-field .voice-auto {
   display: block;
 }
 
-.compact-nav .compact-settings {
-  padding-inline: 5px;
-  font-size: 16px;
-  line-height: 1;
-}
-
-@media (max-width: 350px) {
-  .compact-nav .nav-item {
-    padding-inline: 5px;
-  }
-}
-
 .transcription-settings {
   max-width: 640px;
 }

@@ -911,6 +911,9 @@ fn window_mode() {
     let _ = b.set_attribute("title", label);
     let _ = b.set_attribute("aria-label", label);
     let _ = b.set_attribute("data-mode", if compact { "compact" } else { "expanded" });
+    if compact && UI.with_borrow(|u| u.page == "settings") {
+        navigate("tracker");
+    }
 }
 fn listen(target: &web_sys::EventTarget, name: &str, f: impl FnMut(Event) + 'static) {
     let c = Closure::<dyn FnMut(Event)>::new(f);
