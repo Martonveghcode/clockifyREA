@@ -164,6 +164,7 @@ pub fn start(
                         "/api/state" => serde_json::to_value(database::state(&con)?)?,
                         "/api/auto-tracking/active" => json!(auto_tracking::active_entry(&con)?),
                         "/api/voice/jobs" => json!(voice::jobs(&con)?),
+                        "/api/voice/provider" => json!(voice::provider(&con)?),
                         "/api/health" => {
                             json!({"ok":true,"app":"clockifyREA","version":env!("CARGO_PKG_VERSION")})
                         }
@@ -240,6 +241,8 @@ pub fn start(
                     } else {
                         bail!("Open the desktop app to use this control")
                     }
+                } else if method == "PUT" && path == "/api/voice/provider" {
+                    json!(voice::save_provider(&con, payload)?)
                 } else if method == "POST" && path.starts_with("/api/voice/") {
                     #[cfg(windows)]
                     {

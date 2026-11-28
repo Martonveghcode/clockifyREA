@@ -1,12 +1,58 @@
-use anyhow::{Context, Result};
-use clockify_model::{VoiceJob, VoiceStatus};
+use anyhow::{bail, Context, Result};
+use clockify_model::{TranscriptionProvider, VoiceJob, VoiceStatus};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
+use std::path::Path;
 
 #[cfg(windows)]
 pub(crate) mod microphone;
 #[cfg(windows)]
 pub(crate) mod worker;
+
+pub(crate) fn provider(con: &Connection) -> Result<TranscriptionProvider> {
+    let config: Option<String> = con
+        .query_row(
+            "SELECT config FROM transcription_provider WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match config {
+        Some(config) => Ok(serde_json::from_str(&config)?),
+        None => Ok(TranscriptionProvider::default()),
+    }
+}
+
+pub(crate) fn save_provider(con: &Connection, payload: Value) -> Result<TranscriptionProvider> {
+    let mut provider: TranscriptionProvider =
+        serde_json::from_value(payload).context("Invalid transcription settings")?;
+    for (field, name) in [
+        (&mut provider.ffmpeg_path, "FFmpeg executable"),
+        (&mut provider.model_path, "Whisper model"),
+    ] {
+        *field = field.trim().trim_matches('"').trim().to_owned();
+        if !field.is_empty() {
+            let path = Path::new(field);
+            if !path.is_absolute() || !path.is_file() {
+                bail!("Choose the full path to an existing {name} file, or leave it blank for automatic detection.");
+            }
+        }
+    }
+    if !provider.ffmpeg_path.is_empty()
+        && cfg!(windows)
+        && !Path::new(&provider.ffmpeg_path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        bail!("Choose the FFmpeg .exe file.");
+    }
+    con.execute(
+        "INSERT INTO transcription_provider(id,config) VALUES(1,?)
+         ON CONFLICT(id) DO UPDATE SET config=excluded.config",
+        [serde_json::to_string(&provider)?],
+    )?;
+    Ok(provider)
+}
 
 pub(crate) fn auto_record(con: &Connection) -> Result<bool> {
     Ok(con

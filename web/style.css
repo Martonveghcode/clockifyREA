@@ -102,6 +102,83 @@ dialog .description-field .voice-auto {
   display: block;
 }
 
+.compact-nav .compact-settings {
+  padding-inline: 5px;
+  font-size: 16px;
+  line-height: 1;
+}
+
+@media (max-width: 350px) {
+  .compact-nav .nav-item {
+    padding-inline: 5px;
+  }
+}
+
+.transcription-settings {
+  max-width: 640px;
+}
+
+.transcription-provider-name {
+  margin: 6px 0 18px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.transcription-settings fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.transcription-settings label {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 14px;
+  color: #536573;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.transcription-settings input,
+.transcription-settings select {
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid #d6dde2;
+  border-radius: 3px;
+  background: #fff;
+  color: #34434e;
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.transcription-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.transcription-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#transcription-status {
+  color: #536573;
+  font-size: 12px;
+}
+
+#transcription-status.error {
+  color: #a53838;
+}
+
+#transcription-save {
+  flex-shrink: 0;
+}
+
 #entry-dialog.moved {
   position: fixed;
   inset: auto;

@@ -61,6 +61,33 @@ pub enum VoiceStatus {
     Failed,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TranscriptionProvider {
+    pub ffmpeg_path: String,
+    pub model_path: String,
+    pub compute: WhisperCompute,
+    pub language: WhisperLanguage,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhisperCompute {
+    #[default]
+    Automatic,
+    Gpu,
+    Cpu,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhisperLanguage {
+    #[default]
+    Automatic,
+    English,
+    Spanish,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AutoTrackingGroup {
     pub id: i64,

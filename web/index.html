@@ -13,6 +13,7 @@
       <button class="nav-item" data-page="reports"><span>▥</span> Reports</button>
       <button class="nav-item" data-page="projects"><span>▦</span> Projects</button>
       <button class="nav-item" data-page="auto-tracking"><span>⏱</span> Auto tracking</button>
+      <button class="nav-item" data-page="settings"><span aria-hidden="true">⚙</span> Settings</button>
     </nav>
   </aside>
   <main class="main">
@@ -21,6 +22,7 @@
         <button class="nav-item selected" data-page="tracker" title="Time Tracker">Timer</button>
         <button class="nav-item" data-page="reports" title="Reports">Reports</button>
         <button class="nav-item" data-page="projects" title="Projects">Projects</button>
+        <button class="nav-item compact-settings" data-page="settings" title="Settings" aria-label="Settings">⚙</button>
       </nav>
       <div class="window-drag" title="Drag window" aria-hidden="true"></div>
       <div class="top-actions">
@@ -60,6 +62,41 @@
         <button class="primary" id="new-auto-group" disabled>＋ Add group</button>
       </div>
       <div class="panel auto-groups" id="auto-groups"></div>
+    </section>
+    <section class="content page hidden" id="settings-page">
+      <div class="page-heading"><h1>Settings</h1></div>
+      <form class="panel transcription-settings" id="transcription-form" aria-labelledby="transcription-settings-title">
+        <h2 id="transcription-settings-title">Transcription provider</h2>
+        <p class="transcription-provider-name">Local Whisper via FFmpeg</p>
+        <fieldset id="transcription-fields" disabled>
+          <label>FFmpeg executable
+            <input id="transcription-ffmpeg" type="text" spellcheck="false" placeholder="Use FFmpeg on PATH">
+          </label>
+          <label>Whisper model
+            <input id="transcription-model" type="text" spellcheck="false" placeholder="Detect the school recording assistant’s model">
+          </label>
+          <div class="transcription-options">
+            <label>Processing device
+              <select id="transcription-compute">
+                <option value="automatic">Automatic</option>
+                <option value="gpu">Prefer GPU</option>
+                <option value="cpu">CPU only</option>
+              </select>
+            </label>
+            <label>Language
+              <select id="transcription-language">
+                <option value="automatic">Detect automatically</option>
+                <option value="english">English</option>
+                <option value="spanish">Spanish</option>
+              </select>
+            </label>
+          </div>
+        </fieldset>
+        <div class="transcription-actions">
+          <span id="transcription-status" role="status" aria-live="polite"></span>
+          <button id="transcription-save" type="submit" class="primary" disabled>Save settings</button>
+        </div>
+      </form>
     </section>
   </main>
   <div class="window-edge edge-n" data-edge="n" aria-hidden="true"></div><div class="window-edge edge-s" data-edge="s" aria-hidden="true"></div><div class="window-edge edge-e" data-edge="e" aria-hidden="true"></div><div class="window-edge edge-w" data-edge="w" aria-hidden="true"></div><div class="window-edge edge-ne" data-edge="ne" aria-hidden="true"></div><div class="window-edge edge-nw" data-edge="nw" aria-hidden="true"></div><div class="window-edge edge-se" data-edge="se" aria-hidden="true"></div><div class="window-edge edge-sw" data-edge="sw" aria-hidden="true"></div>

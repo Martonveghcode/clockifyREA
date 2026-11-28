@@ -16,7 +16,9 @@ The supplied transparent red R logo is embedded in the executable for Windows an
 
 Recordings are queued locally as soon as they stop. Closing the window to the system tray stops the microphone and allows transcription to continue. If a form already has a recorded draft, opening it again keeps that draft until you save, remove, or replace it. Choosing **Cancel** on a manual entry discards its draft. A full quit leaves unfinished recordings in the local queue for the next launch. Use **Retry** next to a failed transcription to try again.
 
-Voice descriptions use the installed FFmpeg Whisper filter and the school recording assistant's multilingual `ggml-medium.bin` model with automatic language detection. The model is discovered under `Desktop\misc\audio transcription\models`, including on the redirected desktop. Set `CLOCKIFY_WHISPER_MODEL` to a different local multilingual GGML model, `CLOCKIFY_FFMPEG` to a specific FFmpeg executable, or `CLOCKIFY_WHISPER_CPU=1` to use CPU inference. Audio is removed from the queue after successful transcription.
+Open **Settings → Transcription provider** to configure the local Whisper provider. Choose the full path to an FFmpeg executable with the Whisper filter and a local multilingual GGML model file. Leave the paths blank to use the FFmpeg executable on PATH and detect the school recording assistant's `ggml-medium.bin` under `Desktop\misc\audio transcription\models`, including on the redirected desktop. Choose **Detect automatically** for English and Spanish dictation, or select one language explicitly. Settings apply to the next transcription. Audio is removed from the queue after successful transcription.
+
+The packaged app uses your local FFmpeg and Whisper model files. Automatic settings also honor `CLOCKIFY_FFMPEG`, `CLOCKIFY_WHISPER_MODEL`, and `CLOCKIFY_WHISPER_CPU` if set.
 
 ## Compact and expanded views
 

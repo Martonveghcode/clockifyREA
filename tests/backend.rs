@@ -61,6 +61,49 @@ fn automatic_voice_recording_defaults_on_and_persists_opt_out() {
 }
 
 #[test]
+fn transcription_provider_validates_paths_and_persists_preferences() {
+    let dir = scratch();
+    let path = dir.path().join("db.sqlite3");
+    let model = dir.path().join("local model.bin");
+    let ffmpeg = dir.path().join("ffmpeg.exe");
+    std::fs::write(&model, []).unwrap();
+    std::fs::write(&ffmpeg, []).unwrap();
+    let source = dir.path().to_owned();
+    let app = server::start(0, &path, None, source.clone()).unwrap();
+    let route = "/api/voice/provider";
+    let (_, defaults) = call(app.port, "GET", route, json!({}), "");
+    assert_eq!(defaults["language"], "automatic");
+    assert_eq!(defaults["model_path"], "");
+    let configured = json!({
+        "ffmpeg_path":ffmpeg,
+        "model_path":model,
+        "compute":"cpu",
+        "language":"spanish"
+    });
+    assert_eq!(
+        call(app.port, "PUT", route, configured.clone(), ""),
+        (200, configured.clone())
+    );
+    assert_eq!(
+        call(
+            app.port,
+            "PUT",
+            route,
+            json!({"model_path":"missing.bin"}),
+            ""
+        )
+        .0,
+        400
+    );
+    drop(app);
+    let app = server::start(0, &path, None, source).unwrap();
+    assert_eq!(
+        call(app.port, "GET", route, json!({}), ""),
+        (200, configured)
+    );
+}
+
+#[test]
 fn timer_lifecycle_is_atomic_and_validated() {
     let dir = scratch();
     let mut con = db(&dir.path().join("db.sqlite3"));

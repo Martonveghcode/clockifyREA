@@ -52,7 +52,9 @@ pub fn open(path: &Path) -> Result<Connection> {
             audio BLOB, transcript TEXT, error TEXT,
             CHECK ((scope IS NULL) != (entry_id IS NULL)));
         CREATE TABLE IF NOT EXISTS voice_settings (
-            id INTEGER PRIMARY KEY CHECK (id = 1), auto_record INTEGER NOT NULL);",
+            id INTEGER PRIMARY KEY CHECK (id = 1), auto_record INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS transcription_provider (
+            id INTEGER PRIMARY KEY CHECK (id = 1), config TEXT NOT NULL);",
     )?;
     {
         let tx =

@@ -14,6 +14,7 @@ use web_sys::{
 };
 
 mod auto_tracking;
+mod settings;
 mod voice;
 
 #[derive(Default)]
@@ -573,6 +574,8 @@ fn navigate(page: &str) {
     });
     if page == "reports" {
         UI.with_borrow(|u| render_reports(&u.state));
+    } else if page == "settings" {
+        settings::open();
     }
 }
 fn open_entry(entry: Option<Entry>) {
@@ -1229,6 +1232,11 @@ fn submit(event: Event) {
     if id == "auto-group-form" {
         event.prevent_default();
         auto_tracking::submit_group();
+        return;
+    }
+    if id == "transcription-form" {
+        event.prevent_default();
+        settings::save();
         return;
     }
     if id != "project-form" {

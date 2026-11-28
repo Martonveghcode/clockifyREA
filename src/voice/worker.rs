@@ -1,5 +1,6 @@
 use crate::{database, desktop};
 use anyhow::{bail, Context, Result};
+use clockify_model::{TranscriptionProvider, WhisperCompute, WhisperLanguage};
 use rusqlite::{Connection, OptionalExtension};
 use std::{
     env,
@@ -55,7 +56,7 @@ fn process_next(con: &mut Connection, stop: &AtomicBool) -> Result<bool> {
     let Some((id, audio)) = job else {
         return Ok(false);
     };
-    let result = transcribe(&audio, stop);
+    let result = super::provider(con).and_then(|provider| transcribe(&provider, &audio, stop));
     if stop.load(Ordering::Relaxed) {
         return Ok(false);
     }
@@ -69,7 +70,14 @@ fn process_next(con: &mut Connection, stop: &AtomicBool) -> Result<bool> {
     Ok(true)
 }
 
-fn model_path() -> Result<PathBuf> {
+fn model_path(configured: &str) -> Result<PathBuf> {
+    if !configured.is_empty() {
+        let path = PathBuf::from(configured);
+        if !path.is_file() {
+            bail!("The model file selected in Settings is unavailable.");
+        }
+        return Ok(path);
+    }
     if let Some(model) = env::var_os("CLOCKIFY_WHISPER_MODEL") {
         let path = PathBuf::from(model);
         if !path.is_file() {
@@ -88,7 +96,7 @@ fn model_path() -> Result<PathBuf> {
             return Ok(path);
         }
     }
-    bail!("Local Whisper Medium model not found. Set CLOCKIFY_WHISPER_MODEL to its model file.")
+    bail!("Local Whisper Medium model not found. Choose a model file in Settings.")
 }
 
 fn escape_filter(text: &str, special: &str) -> String {
@@ -108,17 +116,30 @@ fn read_pipe(mut pipe: impl Read) -> io::Result<Vec<u8>> {
     Ok(output)
 }
 
-fn transcribe(audio: &[u8], stop: &AtomicBool) -> Result<String> {
-    let model = model_path()?;
+fn transcribe(provider: &TranscriptionProvider, audio: &[u8], stop: &AtomicBool) -> Result<String> {
+    let model = model_path(&provider.model_path)?;
     // FFmpeg parses the option value and the enclosing filter graph separately.
     let name = model.file_name().context("Invalid Whisper model path")?;
     let name = escape_filter(&escape_filter(&name.to_string_lossy(), "\\':"), "\\'[],;");
-    let gpu = env::var_os("CLOCKIFY_WHISPER_CPU").is_none();
+    let gpu = match provider.compute {
+        WhisperCompute::Automatic => env::var_os("CLOCKIFY_WHISPER_CPU").is_none(),
+        WhisperCompute::Gpu => true,
+        WhisperCompute::Cpu => false,
+    };
+    let language = match provider.language {
+        WhisperLanguage::Automatic => "auto",
+        WhisperLanguage::English => "en",
+        WhisperLanguage::Spanish => "es",
+    };
     let filter = format!(
-        "whisper=model=./{name}:language=auto:queue=10:use_gpu={gpu}:destination=-:format=text"
+        "whisper=model=./{name}:language={language}:queue=10:use_gpu={gpu}:destination=-:format=text"
     );
-    let mut ffmpeg =
-        Command::new(env::var_os("CLOCKIFY_FFMPEG").unwrap_or_else(|| "ffmpeg.exe".into()));
+    let executable = if provider.ffmpeg_path.is_empty() {
+        env::var_os("CLOCKIFY_FFMPEG").unwrap_or_else(|| "ffmpeg.exe".into())
+    } else {
+        provider.ffmpeg_path.clone().into()
+    };
+    let mut ffmpeg = Command::new(executable);
     let mut child = ffmpeg
         .current_dir(model.parent().context("Invalid Whisper model directory")?)
         .args([
@@ -142,7 +163,7 @@ fn transcribe(audio: &[u8], stop: &AtomicBool) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Could not start FFmpeg with the local Whisper filter")?;
+        .context("Could not start FFmpeg. Check the executable in Settings.")?;
     let mut input = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
