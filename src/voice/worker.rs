@@ -70,7 +70,7 @@ fn process_next(con: &mut Connection, stop: &AtomicBool) -> Result<bool> {
     Ok(true)
 }
 
-fn model_path(configured: &str) -> Result<PathBuf> {
+pub(super) fn model_path(configured: &str) -> Result<PathBuf> {
     if !configured.is_empty() {
         let path = PathBuf::from(configured);
         if !path.is_file() {
@@ -85,18 +85,7 @@ fn model_path(configured: &str) -> Result<PathBuf> {
         }
         return Ok(std::path::absolute(path)?);
     }
-    let home = env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .context("Could not locate the Windows user profile")?;
-    for desktop in ["moodle-proxy/Desktop", "Desktop"] {
-        let path = home
-            .join(desktop)
-            .join("misc/audio transcription/models/ggml-medium.bin");
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-    bail!("Local Whisper Medium model not found. Choose a model file in Settings.")
+    bail!("Choose a local Whisper model in Settings to enable dictation.")
 }
 
 fn escape_filter(text: &str, special: &str) -> String {

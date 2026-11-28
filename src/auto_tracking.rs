@@ -347,17 +347,26 @@ mod tests {
     fn case_insensitive_groups_keep_the_current_project_until_all_apps_exit() {
         let dir = tempfile::tempdir().unwrap();
         let mut con = open(&dir.path().join("clockify.sqlite3")).unwrap();
-        let projects = state(&con).unwrap().projects;
+        let study_project = state(&con).unwrap().projects[0].id;
+        let programming_project = mutate(
+            &mut con,
+            "POST",
+            "/api/projects",
+            &json!({"name": "Programming"}),
+        )
+        .unwrap()["id"]
+            .as_i64()
+            .unwrap();
         add_group(
             &mut con,
             "Study",
-            projects[0].id,
+            study_project,
             &[r#""C:\Apps\Anki.exe""#, "ANKI.EXE"],
         );
         add_group(
             &mut con,
             "Programming",
-            projects[1].id,
+            programming_project,
             &["Codex.exe", "Code.exe"],
         );
         assert_eq!(groups(&con).unwrap()[0].executables, ["Anki.exe"]);
@@ -376,9 +385,9 @@ mod tests {
         assert!(result.active_auto_entry.is_none());
         assert_eq!(result.entries.len(), 2);
         assert_eq!(result.entries[0].id, study);
-        assert_eq!(result.entries[0].project_id, Some(projects[0].id));
+        assert_eq!(result.entries[0].project_id, Some(study_project));
         assert_eq!(result.entries[0].end_utc, Some(at(40)));
-        assert_eq!(result.entries[1].project_id, Some(projects[1].id));
+        assert_eq!(result.entries[1].project_id, Some(programming_project));
         assert_eq!(result.entries[1].end_utc, Some(at(30)));
     }
 

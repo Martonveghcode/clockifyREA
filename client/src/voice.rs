@@ -173,6 +173,9 @@ fn update(form: Form, data: &Value) -> Result<Option<i64>, String> {
     CAPTURE.with_borrow_mut(|c| {
         c[form as usize].recording = data["recording"] == true;
         c[form as usize].automatic = data["automatic"] == true;
+        if let Some(message) = data["setup_message"].as_str() {
+            c[form as usize].error = message.to_owned();
+        }
     });
     render_form(form);
     Ok(id)

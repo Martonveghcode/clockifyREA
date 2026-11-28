@@ -12,7 +12,7 @@ try {
         Start-Sleep -Seconds 1
         try {
             $state = Invoke-RestMethod 'http://127.0.0.1:8768/api/state' -TimeoutSec 2
-            if ($state.projects.Count -ne 18 -or $state.entries.Count -ne 0) {
+            if ($state.projects.Count -ne 1 -or $state.projects[0].name -ne 'General' -or $state.entries.Count -ne 0) {
                 throw "Unexpected initial data: $($state.projects.Count) projects, $($state.entries.Count) entries."
             }
             $ok = $true

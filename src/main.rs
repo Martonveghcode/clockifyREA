@@ -48,7 +48,15 @@ fn run() -> Result<()> {
             serde_json::from_str::<serde_json::Value>(s.trim_start_matches('\u{feff}')).ok()
         })
         .and_then(|v| v["source_dir"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| {
+            install
+                .ancestors()
+                .take(4)
+                .find(|dir| dir.join("version.json").is_file())
+                .unwrap_or(install)
+                .to_path_buf()
+        });
     let _lock = if !args.web_only && !args.no_browser {
         if args.port == 0 {
             bail!("Desktop mode requires a fixed port");

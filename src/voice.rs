@@ -34,7 +34,7 @@ pub(crate) fn save_provider(con: &Connection, payload: Value) -> Result<Transcri
         if !field.is_empty() {
             let path = Path::new(field);
             if !path.is_absolute() || !path.is_file() {
-                bail!("Choose the full path to an existing {name} file, or leave it blank for automatic detection.");
+                bail!("Choose the full path to an existing {name} file.");
             }
         }
     }
@@ -99,8 +99,9 @@ pub(crate) fn request(
         )?;
     }
     let auto_record = auto_record(con)?;
+    let mut setup_message = None;
     let action = match path {
-        "/api/voice/prepare" => Action::Prepare,
+        "/api/voice/prepare" => Some(Action::Prepare),
         "/api/voice/open" | "/api/voice/auto-record" if auto_record => {
             validate_draft(con, &scope)?;
             let has_draft = con.query_row(
@@ -109,28 +110,38 @@ pub(crate) fn request(
                 |row| row.get::<_, bool>(0),
             )?;
             if has_draft {
-                Action::Prepare
+                Some(Action::Prepare)
             } else {
-                Action::Start { automatic: true }
+                match worker::model_path(&provider(con)?.model_path) {
+                    Ok(_) => Some(Action::Start { automatic: true }),
+                    Err(error) => {
+                        setup_message = Some(error.to_string());
+                        None
+                    }
+                }
             }
         }
-        "/api/voice/open" => Action::Prepare,
-        "/api/voice/auto-record" => Action::Stop,
-        "/api/voice/alive" => Action::KeepAlive,
+        "/api/voice/open" => Some(Action::Prepare),
+        "/api/voice/auto-record" => Some(Action::Stop),
+        "/api/voice/alive" => Some(Action::KeepAlive),
         "/api/voice/start" => {
             validate_draft(con, &scope)?;
-            Action::Start { automatic: false }
+            worker::model_path(&provider(con)?.model_path)?;
+            Some(Action::Start { automatic: false })
         }
-        "/api/voice/stop" => Action::Stop,
-        "/api/voice/discard" => Action::Discard,
+        "/api/voice/stop" => Some(Action::Stop),
+        "/api/voice/discard" => Some(Action::Discard),
         _ => anyhow::bail!("Not found"),
     };
-    let mode = microphone.call(action, &scope)?;
+    let mode = match action {
+        Some(action) => microphone.call(action, &scope)?,
+        None => None,
+    };
     let job = jobs(con)?
         .into_iter()
         .find(|job| job.scope.as_deref() == Some(&scope));
     Ok(
-        json!({"recording":mode.is_some(),"automatic":mode.unwrap_or(false),"auto_record":auto_record,"job":job}),
+        json!({"recording":mode.is_some(),"automatic":mode.unwrap_or(false),"auto_record":auto_record,"job":job,"setup_message":setup_message}),
     )
 }
 

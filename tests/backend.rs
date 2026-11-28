@@ -108,7 +108,8 @@ fn timer_lifecycle_is_atomic_and_validated() {
     let dir = scratch();
     let mut con = db(&dir.path().join("db.sqlite3"));
     let initial = database::state(&con).unwrap();
-    assert_eq!(initial.projects.len(), 18);
+    assert_eq!(initial.projects.len(), 1);
+    assert_eq!(initial.projects[0].name, "General");
     assert!(initial.entries.is_empty());
     let pid = initial.projects[0].id;
     let first = database::mutate(
@@ -290,7 +291,7 @@ fn http_contract_and_origin_guards() {
             .as_array()
             .unwrap()
             .len(),
-        18
+        1
     );
     assert_eq!(
         call(s.port, "GET", "/api/health", json!({}), "").1["version"],
