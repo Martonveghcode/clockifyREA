@@ -85,13 +85,16 @@ pub(super) enum WebsiteActivity {
     Tab(Option<Url>),
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl WebsiteActivity {
     pub(super) fn document(value: &str) -> Self {
-        Self::Tab(
-            Url::parse(value)
-                .ok()
-                .filter(|url| matches!(url.scheme(), "http" | "https")),
-        )
+        if value.is_empty() {
+            return Self::Tab(None);
+        }
+        match Url::parse(value) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => Self::Tab(Some(url)),
+            Ok(_) => Self::Tab(None),
+            Err(_) => Self::Unobserved,
+        }
     }
 }

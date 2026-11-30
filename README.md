@@ -32,6 +32,8 @@ In expanded view, open **Auto tracking** below **Projects** and add a group. Cho
 
 Enter a domain such as `example.com` to track that host or a prefix such as `example.com/projects/` to track URLs beginning with that path. ClockifyREA checks every 10 seconds, including in the tray. Executable rules include background processes in the same Windows session. Website rules check the selected tab while Opera GX is in the foreground.
 
+Brief gaps while a page loads or another window takes focus can stay part of the same website timer. After 30 seconds without a confirmed match, the timer ends at the last confirmed check. Switching to a confirmed nonmatching page ends the timer at that check.
+
 When several groups match, the current automatic timer continues. If no group is tracking, the first matching group starts. Manual timers take priority. Stopping an automatic timer pauses its group until the listed apps close and Opera GX leaves the matching page, as applicable to the group's rules.
 
 ## Data

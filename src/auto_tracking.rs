@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(saved.website_prefixes, ["example.com/projects/"]);
 
         let sample = |con: &mut Connection, second, url: &str| {
-            let website = WebsiteActivity::Tab(Some(url::Url::parse(url).unwrap()));
+            let website = WebsiteActivity::document(url);
             reconcile(con, &at(second), &website, |_| {
                 unreachable!("website-only group")
             })
@@ -321,6 +321,54 @@ mod tests {
         );
         tick(&mut con, 80, &["Code.exe"]);
         assert!(active_entry(&con).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_website_timer_survives_brief_missed_checks_and_expires_at_its_last_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut con = open(&dir.path().join("clockify.sqlite3")).unwrap();
+        let project = state(&con).unwrap().projects[0].id;
+        mutate(
+            &mut con,
+            "POST",
+            "/api/auto-tracking/groups",
+            &json!({
+                "name": "Website work",
+                "project_id": project,
+                "website_prefixes": ["example.com/projects/"],
+            }),
+        )
+        .unwrap();
+        let sample = |con: &mut Connection, second, url: &str| {
+            reconcile(con, &at(second), &WebsiteActivity::document(url), |_| {
+                unreachable!("website-only group")
+            })
+            .unwrap();
+            active_entry(con).unwrap()
+        };
+
+        tick(&mut con, 0, &[]);
+        assert_eq!(active_entry(&con).unwrap(), None);
+        let first = sample(&mut con, 10, "https://example.com/projects/1").unwrap();
+        tick(&mut con, 20, &[]);
+        assert_eq!(active_entry(&con).unwrap(), Some(first));
+        assert_eq!(sample(&mut con, 30, "URL unavailable"), Some(first));
+        assert_eq!(
+            sample(&mut con, 40, "https://example.com/projects/2"),
+            Some(first)
+        );
+        assert_eq!(state(&con).unwrap().entries.len(), 1);
+
+        for second in [50, 60, 70] {
+            tick(&mut con, second, &[]);
+        }
+        assert_eq!(active_entry(&con).unwrap(), None);
+        assert_eq!(state(&con).unwrap().entries[0].end_utc, Some(at(40)));
+
+        let next = sample(&mut con, 80, "https://example.com/projects/3").unwrap();
+        assert_ne!(first, next);
+        assert_eq!(sample(&mut con, 90, "opera://settings/"), None);
+        assert_eq!(state(&con).unwrap().entries[0].end_utc, Some(at(90)));
     }
 
     #[test]
@@ -499,7 +547,9 @@ fn reconcile(
     } else {
         running_executables(&wanted)?
     };
+    let active = session(&tx)?;
     let mut matching = Vec::new();
+    let mut unobserved_project = None;
     for (group, paused) in groups {
         let app_running = group
             .executables
@@ -524,10 +574,15 @@ fn reconcile(
         }
         if running && !paused {
             matching.push(group);
+        } else if !paused
+            && website_unknown
+            && active.as_ref().is_some_and(|s| s.group_id == group.id)
+        {
+            unobserved_project = Some(group.project_id);
         }
     }
 
-    if let Some(active) = session(&tx)? {
+    if let Some(active) = active {
         let project: Option<i64> = tx.query_row(
             "SELECT project_id FROM entries WHERE id=?",
             [active.entry_id],
@@ -538,6 +593,7 @@ fn reconcile(
             .any(|g| g.id == active.group_id && Some(g.project_id) == project);
         let gap = chrono::DateTime::parse_from_rfc3339(time)?
             - chrono::DateTime::parse_from_rfc3339(&active.last_seen)?;
+        let website_unobserved = unobserved_project.is_some() && unobserved_project == project;
         // A suspended or stalled app cannot observe activity during the gap.
         let missed_checks = gap.num_seconds() > 30;
         if still_matches && !missed_checks {
@@ -547,10 +603,14 @@ fn reconcile(
             )?;
             return Ok(tx.commit()?);
         }
+        // Allow brief loads and focus changes without advancing the last confirmed match.
+        if website_unobserved && gap.num_seconds() < 30 {
+            return Ok(tx.commit()?);
+        }
         finish(
             &tx,
             &active,
-            if missed_checks {
+            if missed_checks || website_unobserved {
                 &active.last_seen
             } else {
                 time

@@ -1,11 +1,21 @@
 use super::WebsiteActivity;
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path, ptr};
 use windows::{
-    core::Interface,
+    core::{Interface, BSTR},
     Win32::{
-        Foundation::{LRESULT, WPARAM},
-        System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
-        UI::Accessibility::{IAccessible, ObjectFromLresult, ROLE_SYSTEM_DOCUMENT},
+        Foundation::{HWND as ComWindow, LRESULT, WPARAM},
+        System::{
+            Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+                COINIT_MULTITHREADED,
+            },
+            Variant::VARIANT,
+        },
+        UI::Accessibility::{
+            CUIAutomation8, IAccessible, IUIAutomation2, IUIAutomationCondition,
+            IUIAutomationValuePattern, ObjectFromLresult, TreeScope_Descendants,
+            UIA_ClassNamePropertyId, UIA_ValuePatternId, ROLE_SYSTEM_DOCUMENT,
+        },
     },
 };
 use windows_sys::Win32::{
@@ -25,6 +35,7 @@ use windows_sys::Win32::{
 pub(crate) struct Browser {
     process: Option<(u32, bool)>,
     last_window: Option<HWND>,
+    address_bar: Option<AddressBar>,
     com: Option<Com>,
 }
 
@@ -53,7 +64,15 @@ impl Browser {
             self.com = Com::new().ok();
         }
         if self.com.is_some() {
-            if let Some(url) = selected_document_url(hwnd) {
+            if self.address_bar.is_none() {
+                self.address_bar = AddressBar::new().ok();
+            }
+            let url = self
+                .address_bar
+                .as_ref()
+                .and_then(|bar| bar.url(hwnd))
+                .or_else(|| selected_document_url(hwnd));
+            if let Some(url) = url {
                 if unsafe { GetForegroundWindow() } == hwnd {
                     return WebsiteActivity::document(&url);
                 }
@@ -144,6 +163,55 @@ impl Drop for Com {
     }
 }
 
+struct AddressBar {
+    automation: IUIAutomation2,
+    toolbar: IUIAutomationCondition,
+    field: IUIAutomationCondition,
+}
+
+impl AddressBar {
+    fn new() -> windows::core::Result<Self> {
+        unsafe {
+            let automation: IUIAutomation2 =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            automation.SetConnectionTimeout(500)?;
+            automation.SetTransactionTimeout(500)?;
+            let class = |name: &str| {
+                automation.CreatePropertyCondition(
+                    UIA_ClassNamePropertyId,
+                    &VARIANT::from(BSTR::from(name)),
+                )
+            };
+            Ok(Self {
+                toolbar: class("ToolbarViewGx")?,
+                field: class("AddressTextfieldView")?,
+                automation,
+            })
+        }
+    }
+
+    fn url(&self, window: HWND) -> Option<String> {
+        unsafe {
+            // Scope the lookup to the browser toolbar. Page inputs also expose Value patterns.
+            let window = self.automation.ElementFromHandle(ComWindow(window)).ok()?;
+            let toolbar = window
+                .FindFirst(TreeScope_Descendants, &self.toolbar)
+                .ok()?;
+            let field = toolbar.FindFirst(TreeScope_Descendants, &self.field).ok()?;
+            // When the field is being edited, fall back to the renderer's committed URL.
+            if field.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || field.CurrentIsOffscreen().ok()?.as_bool()
+            {
+                return None;
+            }
+            let value: IUIAutomationValuePattern =
+                field.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+            let url = value.CurrentValue().ok()?;
+            (!field.CurrentHasKeyboardFocus().ok()?.as_bool()).then(|| url.to_string())
+        }
+    }
+}
+
 #[derive(Default)]
 struct Renderers {
     window: RECT,
@@ -167,10 +235,7 @@ fn selected_document_url(window: HWND) -> Option<String> {
     renderers
         .visible
         .sort_by_key(|&(area, _)| std::cmp::Reverse(area));
-    renderers
-        .visible
-        .into_iter()
-        .find_map(|(_, hwnd)| document_url(hwnd))
+    document_url(renderers.visible.first()?.1)
 }
 
 unsafe extern "system" fn find_renderer(hwnd: HWND, data: LPARAM) -> i32 {
