@@ -1057,7 +1057,7 @@ fn export_csv() -> Result<(), JsValue> {
     let a = doc().create_element("a")?.dyn_into::<HtmlAnchorElement>()?;
     a.set_href(&url);
     a.set_download(&format!(
-        "clockifyREA-{}-to-{}.csv",
+        "ClockR-{}-to-{}.csv",
         val("report-from"),
         val("report-to")
     ));

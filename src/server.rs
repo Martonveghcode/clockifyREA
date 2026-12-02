@@ -162,7 +162,7 @@ pub fn start(
                         "/api/voice/jobs" => json!(voice::jobs(&con)?),
                         "/api/voice/provider" => json!(voice::provider(&con)?),
                         "/api/health" => {
-                            json!({"ok":true,"app":"clockifyREA","version":env!("CARGO_PKG_VERSION")})
+                            json!({"ok":true,"app":"ClockR","version":env!("CARGO_PKG_VERSION")})
                         }
                         "/api/update" => update_status(&source),
                         "/api/window" => {

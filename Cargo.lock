@@ -340,7 +340,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "clockifyREA"
+name = "ClockR"
 version = "4.0.1"
 dependencies = [
  "anyhow",

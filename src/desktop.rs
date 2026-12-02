@@ -323,11 +323,10 @@ mod windows {
         let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
         let b = launch_bounds(&monitors(), true);
-        let icon =
-            image::load_from_memory(include_bytes!("../assets/clockifyREA.png"))?.into_rgba8();
+        let icon = image::load_from_memory(include_bytes!("../assets/ClockR.png"))?.into_rgba8();
         let (iw, ih) = icon.dimensions();
         let window = WindowBuilder::new()
-            .with_title("clockifyREA")
+            .with_title("ClockR")
             .with_decorations(false)
             .with_inner_size(PhysicalSize::new(b.width as u32, b.height as u32))
             .with_min_inner_size(PhysicalSize::new(320, 380))
@@ -381,7 +380,7 @@ mod windows {
                 Event::UserEvent(DesktopEvent::Tray(tray::Action::Open)) => {
                     close_at = None;
                     if let Err(error) = show_window(&window, &mut webview, &url) {
-                        eprintln!("Could not reopen clockifyREA: {error:#}");
+                        eprintln!("Could not reopen ClockR: {error:#}");
                     }
                 }
                 Event::UserEvent(DesktopEvent::Tray(tray::Action::Quit)) => {

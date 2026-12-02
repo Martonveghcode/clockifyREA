@@ -3,7 +3,7 @@ members = ["client", "shared"]
 resolver = "2"
 
 [package]
-name = "clockifyREA"
+name = "ClockR"
 version = "4.0.1"
 edition = "2021"
 rust-version = "1.90"

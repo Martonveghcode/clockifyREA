@@ -1,7 +1,10 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$exe = Join-Path $root 'dist\clockifyREA.exe'
+$exe = Join-Path $root 'dist\ClockR.exe'
 if (-not (Test-Path $exe)) { throw 'Build the executable first.' }
+if ((Get-Item -LiteralPath $exe).VersionInfo.ProductName -cne 'ClockR') {
+    throw 'The packaged executable must be named ClockR in Windows.'
+}
 $smokeDir = Join-Path $root ('work\smoke-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
 $smokeDb = Join-Path $smokeDir 'clockify-local.sqlite3'
@@ -23,6 +26,9 @@ try {
         }
     }
     if (-not $ok) { throw 'Executable did not start its localhost server.' }
+    if ((Invoke-RestMethod 'http://127.0.0.1:8768/api/health' -TimeoutSec 2).app -cne 'ClockR') {
+        throw 'The running app did not identify itself as ClockR.'
+    }
     $headers = @{'X-Clockify-Local'='1'}
     $timer = Invoke-RestMethod 'http://127.0.0.1:8768/api/timer/start' -Method Post -Headers $headers -ContentType 'application/json' -Body '{"description":"Packaged Rust smoke test"}'
     $state = Invoke-RestMethod 'http://127.0.0.1:8768/api/state'

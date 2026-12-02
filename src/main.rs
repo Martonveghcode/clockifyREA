@@ -93,7 +93,7 @@ fn run() -> Result<()> {
     }
     let server = clockify_local::server::start(args.port, &db, None, source)?;
     let url = format!("http://127.0.0.1:{}", server.port);
-    println!("clockifyREA: {url}");
+    println!("ClockR: {url}");
     if !args.no_browser {
         webbrowser::open(&url)?;
     }
@@ -106,7 +106,7 @@ fn run() -> Result<()> {
 }
 fn main() {
     if let Err(e) = run() {
-        eprintln!("clockifyREA: {e:#}");
+        eprintln!("ClockR: {e:#}");
         std::process::exit(1);
     }
 }

@@ -27,16 +27,16 @@ try {
     if ($Check) {
         & cargo fmt --all -- --check
         if ($LASTEXITCODE -ne 0) { throw 'Rust formatting check failed.' }
-        & cargo test --locked -p clockifyREA -p clockify-model
+        & cargo test --locked -p ClockR -p clockify-model
         if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed.' }
-        & cargo clippy --locked -p clockifyREA -p clockify-model --all-targets -- -D warnings
+        & cargo clippy --locked -p ClockR -p clockify-model --all-targets -- -D warnings
         if ($LASTEXITCODE -ne 0) { throw 'Native Rust lint check failed.' }
         & cargo clippy --locked -p clockify-client --target wasm32-unknown-unknown -- -D warnings
         if ($LASTEXITCODE -ne 0) { throw 'WebAssembly Rust lint check failed.' }
     }
-    & cargo build --locked -p clockifyREA --release
+    & cargo build --locked -p ClockR --release
     if ($LASTEXITCODE -ne 0) { throw 'Windows executable build failed.' }
     New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
-    Copy-Item -LiteralPath (Join-Path $root 'target\release\clockifyREA.exe') -Destination (Join-Path $root 'dist\clockifyREA.exe') -Force
+    Copy-Item -LiteralPath (Join-Path $root 'target\release\ClockR.exe') -Destination (Join-Path $root 'dist\ClockR.exe') -Force
 } finally { Pop-Location }
-Write-Host "Built: $(Join-Path $root 'dist\clockifyREA.exe')"
+Write-Host "Built: $(Join-Path $root 'dist\ClockR.exe')"

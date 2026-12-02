@@ -54,7 +54,7 @@ impl Tray {
             )
         };
         if icon.is_null() {
-            bail!("Could not load the clockifyREA tray icon");
+            bail!("Could not load the ClockR tray icon");
         }
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -65,7 +65,7 @@ impl Tray {
             hIcon: icon,
             ..Default::default()
         };
-        for (slot, ch) in data.szTip.iter_mut().zip("clockifyREA".encode_utf16()) {
+        for (slot, ch) in data.szTip.iter_mut().zip("ClockR".encode_utf16()) {
             *slot = ch;
         }
         data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -84,7 +84,7 @@ impl Tray {
             )
         } == 0
         {
-            bail!("Could not register the clockifyREA tray controls");
+            bail!("Could not register the ClockR tray controls");
         }
         state.ensure_icon();
         Ok(Self(state))
@@ -155,8 +155,8 @@ fn context_menu(hwnd: HWND, x: i32, y: i32) -> Option<Action> {
         if menu.is_null() {
             return None;
         }
-        AppendMenuW(menu, MF_STRING, OPEN, w!("Open clockifyREA"));
-        AppendMenuW(menu, MF_STRING, QUIT, w!("Quit clockifyREA"));
+        AppendMenuW(menu, MF_STRING, OPEN, w!("Open ClockR"));
+        AppendMenuW(menu, MF_STRING, QUIT, w!("Quit ClockR"));
         SetForegroundWindow(hwnd);
         let selected = TrackPopupMenu(
             menu,
