@@ -5,17 +5,22 @@ use rusqlite::TransactionBehavior;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::HashSet;
+#[cfg(windows)]
+use std::{path::Path, sync::mpsc, thread, time::Instant};
 
 #[cfg(windows)]
-pub(crate) mod opera;
+mod opera;
 mod website;
 #[cfg(any(windows, test))]
 use website::{WebsiteActivity, WebsitePrefix};
 
 #[cfg(windows)]
-pub(crate) const INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+const INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn rules(con: &Connection, only_active_projects: bool) -> Result<Vec<(AutoTrackingGroup, bool)>> {
+const WAIT_FOR_ALL_RULES: i64 = 1;
+const WAIT_FOR_APPS: i64 = 2;
+
+fn rules(con: &Connection, only_active_projects: bool) -> Result<Vec<(AutoTrackingGroup, i64)>> {
     let mut stmt = con.prepare(
         "SELECT g.id,g.name,g.project_id,g.executables,g.paused,g.website_prefixes FROM auto_tracking_groups g
          JOIN projects p ON p.id=g.project_id WHERE NOT ? OR p.archived=0 ORDER BY g.id",
@@ -140,6 +145,11 @@ pub(crate) fn save_group(
              paused=CASE WHEN executables=? AND website_prefixes=? THEN paused ELSE 0 END WHERE id=?",
             params![name, project_id, names, websites, names, websites, id],
         )?;
+        con.execute(
+            "UPDATE entries SET description=? WHERE project_id=? AND id=(
+               SELECT entry_id FROM auto_tracking_session WHERE group_id=?)",
+            params![name, project_id, id],
+        )?;
         Ok(id)
     } else {
         con.execute(
@@ -154,18 +164,20 @@ struct Session {
     entry_id: i64,
     group_id: i64,
     last_seen: String,
+    website_matched: bool,
 }
 
 fn session(con: &Connection) -> Result<Option<Session>> {
     Ok(con
         .query_row(
-            "SELECT entry_id,group_id,last_seen_utc FROM auto_tracking_session WHERE id=1",
+            "SELECT entry_id,group_id,last_seen_utc,website_matched FROM auto_tracking_session WHERE id=1",
             [],
             |row| {
                 Ok(Session {
                     entry_id: row.get(0)?,
                     group_id: row.get(1)?,
                     last_seen: row.get(2)?,
+                    website_matched: row.get(3)?,
                 })
             },
         )
@@ -196,8 +208,15 @@ pub(crate) fn pause(con: &Connection, id: i64, end: &str) -> Result<()> {
         .filter(|s| s.entry_id == id)
         .context("This timer is no longer active")?;
     con.execute(
-        "UPDATE auto_tracking_groups SET paused=1 WHERE id=?",
-        [running.group_id],
+        "UPDATE auto_tracking_groups SET paused=? WHERE id=?",
+        params![
+            if running.website_matched {
+                WAIT_FOR_ALL_RULES
+            } else {
+                WAIT_FOR_APPS
+            },
+            running.group_id
+        ],
     )?;
     finish(con, &running, end)
 }
@@ -378,8 +397,11 @@ mod tests {
         let mut con = open(&path).unwrap();
         let project = state(&con).unwrap().projects[0].id;
         let id = add_group(&mut con, "Legacy group", project, &["Code.exe"]);
-        con.execute_batch("ALTER TABLE auto_tracking_groups DROP COLUMN website_prefixes")
-            .unwrap();
+        con.execute_batch(
+            "ALTER TABLE auto_tracking_groups DROP COLUMN website_prefixes;
+             ALTER TABLE auto_tracking_session DROP COLUMN website_matched;",
+        )
+        .unwrap();
         drop(con);
 
         let mut con = open(&path).unwrap();
@@ -437,6 +459,58 @@ mod tests {
         assert_eq!(result.entries[0].end_utc, Some(at(40)));
         assert_eq!(result.entries[1].project_id, Some(programming_project));
         assert_eq!(result.entries[1].end_utc, Some(at(30)));
+    }
+
+    #[test]
+    fn a_mixed_group_stops_and_rearms_after_its_exact_executable_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut con = open(&dir.path().join("clockify.sqlite3")).unwrap();
+        let project = state(&con).unwrap().projects[0].id;
+        let group = mutate(
+            &mut con,
+            "POST",
+            "/api/auto-tracking/groups",
+            &json!({"name": "Drawing", "project_id": project,
+                "executables": ["paint.exe"], "website_prefixes": ["example.com"]}),
+        )
+        .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        tick(&mut con, 0, &["paint-helper.exe"]);
+        assert_eq!(active_entry(&con).unwrap(), None);
+        tick(&mut con, 10, &["PAINT.EXE"]);
+        let entry = state(&con).unwrap().entries.remove(0);
+        assert_eq!(entry.description, "Drawing");
+        assert_eq!(entry.project_id, Some(project));
+        mutate(
+            &mut con,
+            "PUT",
+            &format!("/api/auto-tracking/groups/{group}"),
+            &json!({"name": "Sketching", "project_id": project}),
+        )
+        .unwrap();
+        tick(&mut con, 20, &["paint-helper.exe"]);
+        let finished = state(&con).unwrap().entries.remove(0);
+        assert_eq!(finished.id, entry.id);
+        assert_eq!(finished.description, "Sketching");
+        assert_eq!(finished.end_utc, Some(at(20)));
+        assert_eq!(active_entry(&con).unwrap(), None);
+
+        tick(&mut con, 30, &["paint.exe"]);
+        let entry = active_entry(&con).unwrap().unwrap();
+        mutate(
+            &mut con,
+            "POST",
+            "/api/auto-tracking/stop",
+            &json!({"id": entry}),
+        )
+        .unwrap();
+        tick(&mut con, 40, &["paint.exe"]);
+        assert_eq!(active_entry(&con).unwrap(), None);
+        tick(&mut con, 50, &[]);
+        tick(&mut con, 60, &["paint.exe"]);
+        assert!(active_entry(&con).unwrap().is_some());
     }
 
     #[test]
@@ -566,19 +640,22 @@ fn reconcile(
         let running = app_running || website_running;
         let website_unknown =
             !group.website_prefixes.is_empty() && matches!(website, WebsiteActivity::Unobserved);
-        if paused && !running && !website_unknown {
+        if paused != 0 && !running && (!website_unknown || paused == WAIT_FOR_APPS) {
             tx.execute(
                 "UPDATE auto_tracking_groups SET paused=0 WHERE id=?",
                 [group.id],
             )?;
         }
-        if running && !paused {
-            matching.push(group);
-        } else if !paused
-            && website_unknown
-            && active.as_ref().is_some_and(|s| s.group_id == group.id)
-        {
-            unobserved_project = Some(group.project_id);
+        if paused == 0 {
+            if running {
+                matching.push((group, website_running));
+            } else if website_unknown
+                && active
+                    .as_ref()
+                    .is_some_and(|s| s.group_id == group.id && s.website_matched)
+            {
+                unobserved_project = Some(group.project_id);
+            }
         }
     }
 
@@ -590,16 +667,16 @@ fn reconcile(
         )?;
         let still_matches = matching
             .iter()
-            .any(|g| g.id == active.group_id && Some(g.project_id) == project);
+            .find(|(group, _)| group.id == active.group_id && Some(group.project_id) == project);
         let gap = chrono::DateTime::parse_from_rfc3339(time)?
             - chrono::DateTime::parse_from_rfc3339(&active.last_seen)?;
         let website_unobserved = unobserved_project.is_some() && unobserved_project == project;
         // A suspended or stalled app cannot observe activity during the gap.
         let missed_checks = gap.num_seconds() > 30;
-        if still_matches && !missed_checks {
+        if let Some((_, website_matched)) = still_matches.filter(|_| !missed_checks) {
             tx.execute(
-                "UPDATE auto_tracking_session SET last_seen_utc=? WHERE id=1",
-                [time],
+                "UPDATE auto_tracking_session SET last_seen_utc=?,website_matched=? WHERE id=1",
+                params![time, website_matched],
             )?;
             return Ok(tx.commit()?);
         }
@@ -618,35 +695,104 @@ fn reconcile(
         )?;
     }
 
-    if let Some(group) = matching.first() {
+    if let Some((group, website_matched)) = matching.first() {
         let started = tx.execute(
             "INSERT INTO entries(description,project_id,start_utc,created_utc)
              SELECT ?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM entries WHERE end_utc IS NULL)",
             params![group.name, group.project_id, time, time],
         )?;
         if started > 0 {
-            tx.execute("INSERT INTO auto_tracking_session(id,entry_id,group_id,last_seen_utc) VALUES(1,?,?,?)", params![tx.last_insert_rowid(), group.id, time])?;
+            tx.execute(
+                "INSERT INTO auto_tracking_session(id,entry_id,group_id,last_seen_utc,website_matched)
+                 VALUES(1,?,?,?,?)",
+                params![tx.last_insert_rowid(), group.id, time, website_matched],
+            )?;
         }
     }
     Ok(tx.commit()?)
 }
 
 #[cfg(windows)]
-pub(crate) fn poll(con: &mut Connection, browser: &mut opera::Browser) -> Result<()> {
+pub(crate) struct Worker {
+    stop: mpsc::Sender<()>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl Worker {
+    pub(crate) fn start(db: &Path) -> Result<Option<Self>> {
+        let mut lock_path = db.as_os_str().to_owned();
+        lock_path.push(".auto-tracking.lock");
+        let Some(lock) = crate::desktop::file_lock(Path::new(&lock_path))? else {
+            return Ok(None);
+        };
+        let mut con = crate::database::open(db)?;
+        finish_on_exit(&mut con, None)?;
+
+        let (stop, stopping) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("auto-tracking".into())
+            .spawn(move || {
+                let _lock = lock;
+                let mut browser = None;
+                loop {
+                    let next_check = Instant::now() + INTERVAL;
+                    if let Err(error) = poll(&mut con, &mut browser) {
+                        eprintln!("Auto tracking check failed: {error:#}");
+                    }
+                    if stopping.recv_timeout(next_check.saturating_duration_since(Instant::now()))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        break;
+                    }
+                }
+                if let Err(error) = finish_on_exit(&mut con, Some(&crate::database::now())) {
+                    eprintln!("Could not finish auto tracking on exit: {error:#}");
+                }
+            })?;
+        Ok(Some(Self {
+            stop,
+            thread: Some(thread),
+        }))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn poll(con: &mut Connection, browser: &mut Option<opera::Probe>) -> Result<()> {
     let has_websites: bool = con.query_row(
         "SELECT EXISTS(SELECT 1 FROM auto_tracking_groups g JOIN projects p ON p.id=g.project_id
          WHERE p.archived=0 AND g.website_prefixes<>'[]')",
         [],
         |row| row.get(0),
     )?;
-    let time = crate::database::now();
     let website = if has_websites {
-        browser.active_tab()
+        if browser.is_none() {
+            *browser = opera::Probe::start()
+                .inspect_err(|error| eprintln!("Could not start Opera website tracking: {error}"))
+                .ok();
+        }
+        browser
+            .as_ref()
+            .map_or(WebsiteActivity::Unobserved, opera::Probe::sample)
     } else {
-        *browser = opera::Browser::default();
         WebsiteActivity::Unobserved
     };
-    reconcile(con, &time, &website, windows::running_executables)
+    reconcile(
+        con,
+        &crate::database::now(),
+        &website,
+        windows::running_executables,
+    )
 }
 
 #[cfg(windows)]

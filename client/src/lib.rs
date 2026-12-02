@@ -303,9 +303,13 @@ fn apply_tracker(snapshot: TrackerState, older: u32) {
         }
         if let Some(entry) = &running {
             let previous = u.running.as_ref();
-            if previous.is_none_or(|old| {
-                old.id != entry.id || old.pending_stop_utc != entry.pending_stop_utc
-            }) {
+            if state.active_auto_entry == Some(entry.id)
+                || previous.is_none_or(|old| {
+                    old.id != entry.id
+                        || old.start_utc != entry.start_utc
+                        || old.pending_stop_utc != entry.pending_stop_utc
+                })
+            {
                 set_val("timer-description", &entry.description);
                 set_project_options(
                     "timer-project",

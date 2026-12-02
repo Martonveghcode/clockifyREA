@@ -1,5 +1,13 @@
 use super::WebsiteActivity;
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path, ptr};
+use std::{
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::Path,
+    ptr,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
     core::{Interface, BSTR},
     Win32::{
@@ -31,8 +39,45 @@ use windows_sys::Win32::{
     },
 };
 
+pub(super) struct Probe {
+    request: mpsc::SyncSender<(Instant, mpsc::Sender<WebsiteActivity>)>,
+}
+
+impl Probe {
+    pub(super) fn start() -> std::io::Result<Self> {
+        let (request, requests) = mpsc::sync_channel::<(Instant, mpsc::Sender<WebsiteActivity>)>(1);
+        thread::Builder::new()
+            .name("opera-website-tracking".into())
+            .spawn(move || {
+                let mut browser = Browser::default();
+                while let Ok((deadline, reply)) = requests.recv() {
+                    if Instant::now() < deadline {
+                        let _ = reply.send(browser.active_tab());
+                    }
+                }
+            })?;
+        Ok(Self { request })
+    }
+
+    pub(super) fn sample(&self) -> WebsiteActivity {
+        // A browser accessibility call can stall. Bound its effect on executable polling.
+        let timeout = Duration::from_secs(2);
+        let (reply, result) = mpsc::channel();
+        if self
+            .request
+            .try_send((Instant::now() + timeout, reply))
+            .is_err()
+        {
+            return WebsiteActivity::Unobserved;
+        }
+        result
+            .recv_timeout(timeout)
+            .unwrap_or(WebsiteActivity::Unobserved)
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct Browser {
+struct Browser {
     process: Option<(u32, bool)>,
     last_window: Option<HWND>,
     address_bar: Option<AddressBar>,

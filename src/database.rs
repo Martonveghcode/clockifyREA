@@ -45,7 +45,8 @@ pub fn open(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS auto_tracking_session (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
-            group_id INTEGER NOT NULL, last_seen_utc TEXT NOT NULL);
+            group_id INTEGER NOT NULL, last_seen_utc TEXT NOT NULL,
+            website_matched INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS voice_jobs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             scope TEXT UNIQUE, entry_id INTEGER UNIQUE REFERENCES entries(id) ON DELETE CASCADE,
@@ -78,6 +79,17 @@ pub fn open(path: &Path) -> Result<Connection> {
                 [],
             )?;
         }
+        let has_website_matched: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('auto_tracking_session') WHERE name='website_matched')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_website_matched {
+            tx.execute(
+                "ALTER TABLE auto_tracking_session ADD COLUMN website_matched INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         tx.commit()?;
     }
     if con.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get::<_, i64>(0))? == 0 {
@@ -93,23 +105,26 @@ pub fn open(path: &Path) -> Result<Connection> {
 }
 
 pub fn state(con: &Connection) -> Result<State> {
-    let mut state = state_metadata(con)?;
-    state.entries = query_entries(con, "", [])?;
+    let tx = con.unchecked_transaction()?;
+    let mut state = state_metadata(&tx)?;
+    state.entries = query_entries(&tx, "", [])?;
+    tx.commit()?;
     Ok(state)
 }
 
 pub fn tracker_state(con: &Connection, since: Option<&str>, older: u32) -> Result<TrackerState> {
-    let mut state = state_metadata(con)?;
-    let running = query_entries(con, "WHERE e.end_utc IS NULL", [])?.pop();
+    let tx = con.unchecked_transaction()?;
+    let mut state = state_metadata(&tx)?;
+    let running = query_entries(&tx, "WHERE e.end_utc IS NULL", [])?.pop();
     let mut has_older_entries = false;
     if let Some(since) = since {
         state.entries = query_entries(
-            con,
+            &tx,
             "WHERE e.start_utc >= ? AND e.pending_stop_utc IS NULL",
             [since],
         )?;
         let mut older_entries = query_entries_with_limit(
-            con,
+            &tx,
             "WHERE e.start_utc < ? AND e.pending_stop_utc IS NULL",
             params![since, i64::from(older) + 1],
             "LIMIT ?",
@@ -118,6 +133,7 @@ pub fn tracker_state(con: &Connection, since: Option<&str>, older: u32) -> Resul
         older_entries.truncate(older as usize);
         state.entries.append(&mut older_entries);
     }
+    tx.commit()?;
     Ok(TrackerState {
         state,
         running,
@@ -405,7 +421,7 @@ pub fn mutate(con: &mut Connection, method: &str, path: &str, p: &Value) -> Resu
                 .trim_start_matches("/api/projects/")
                 .parse()
                 .context("Invalid project")?;
-            let old = state(&tx)?
+            let old = state_metadata(&tx)?
                 .projects
                 .into_iter()
                 .find(|x| x.id == id)

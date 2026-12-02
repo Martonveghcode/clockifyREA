@@ -29,6 +29,8 @@ pub struct RunningServer {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
     #[cfg(windows)]
+    tracking: Option<auto_tracking::Worker>,
+    #[cfg(windows)]
     voice_worker: Option<thread::JoinHandle<()>>,
     #[cfg(windows)]
     microphone: Option<Arc<voice::microphone::Microphone>>,
@@ -50,6 +52,8 @@ impl Drop for RunningServer {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
+        #[cfg(windows)]
+        drop(self.tracking.take());
         #[cfg(windows)]
         drop(self.microphone.take());
         #[cfg(windows)]
@@ -102,15 +106,7 @@ pub fn start(
         .context("Missing listener address")?
         .port();
     #[cfg(windows)]
-    let tracking_lock = {
-        let mut path = db.as_os_str().to_owned();
-        path.push(".auto-tracking.lock");
-        let lock = desktop::file_lock(Path::new(&path))?;
-        if lock.is_some() {
-            auto_tracking::finish_on_exit(&mut con, None)?;
-        }
-        lock
-    };
+    let tracking = auto_tracking::Worker::start(db)?;
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]
     let microphone = Arc::new(voice::microphone::Microphone::open(db)?);
@@ -120,33 +116,9 @@ pub fn start(
     let voice_worker = Some(voice::worker::start(db.to_owned(), stop.clone())?);
     let stopping = stop.clone();
     let worker = thread::spawn(move || {
-        #[cfg(windows)]
-        let mut next_check = tracking_lock.as_ref().map(|_| std::time::Instant::now());
-        #[cfg(windows)]
-        let mut browser = auto_tracking::opera::Browser::default();
         while !stopping.load(Ordering::Relaxed) {
-            #[cfg(windows)]
-            if let Some(check) = next_check
-                .as_mut()
-                .filter(|time| std::time::Instant::now() >= **time)
-            {
-                *check = std::time::Instant::now() + auto_tracking::INTERVAL;
-                if let Err(error) = auto_tracking::poll(&mut con, &mut browser) {
-                    eprintln!("Auto tracking check failed: {error:#}");
-                }
-            }
-            #[cfg(windows)]
-            let timeout =
-                next_check.map(|time| time.saturating_duration_since(std::time::Instant::now()));
-            #[cfg(not(windows))]
-            let timeout: Option<std::time::Duration> = None;
-            let request = match timeout {
-                Some(wait) => server.recv_timeout(wait),
-                None => server.recv().map(Some),
-            };
-            let mut req = match request {
-                Ok(Some(r)) => r,
-                Ok(None) => continue,
+            let mut req = match server.recv() {
+                Ok(r) => r,
                 Err(_) => break,
             };
             let path = req.url().split('?').next().unwrap_or("/").to_owned();
@@ -304,18 +276,14 @@ pub fn start(
                 .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap());
             let _ = req.respond(response);
         }
-        #[cfg(windows)]
-        if tracking_lock.is_some() {
-            if let Err(error) = auto_tracking::finish_on_exit(&mut con, Some(&database::now())) {
-                eprintln!("Could not finish auto tracking on exit: {error:#}");
-            }
-        }
     });
     Ok(RunningServer {
         port,
         listener,
         stop,
         worker: Some(worker),
+        #[cfg(windows)]
+        tracking,
         #[cfg(windows)]
         voice_worker,
         #[cfg(windows)]
